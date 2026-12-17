@@ -33,10 +33,49 @@ import keyboard  # noqa: E402
 import pygame  # noqa: E402
 import pyperclip  # noqa: E402
 
+__version__ = "1.0.0"
+
+FROZEN = bool(getattr(sys, "frozen", False))  # running as the packaged ReadAloud.exe
 HERE = Path(__file__).resolve().parent
-CONFIG_PATH = HERE / "config.json"
-LOG_PATH = HERE / "readaloud.log"
+# The .exe unpacks to a temp folder each run, so its settings live in %APPDATA%\ReadAloud.
+DATA_DIR = Path(os.environ.get("APPDATA", str(HERE))) / "ReadAloud" if FROZEN else HERE
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+CONFIG_PATH = DATA_DIR / "config.json"
+LOG_PATH = DATA_DIR / "readaloud.log"
 LOCK_PORT = 47891  # single-instance lock + local control channel
+
+
+def launch_cmd(settings: bool = False) -> list[str]:
+    """Command line that starts the service (or the settings window) without a console."""
+    if FROZEN:
+        return [sys.executable] + (["--settings"] if settings else [])
+    pythonw = str(Path(sys.executable).with_name("pythonw.exe"))
+    return [pythonw, str(HERE / ("readaloud_gui.py" if settings else "readaloud.py"))]
+
+
+def make_shortcut(link: Path, settings: bool = False, description: str = "ReadAloud") -> None:
+    """Create a Windows .lnk via PowerShell (EncodedCommand avoids all quoting problems)."""
+    import base64
+    import subprocess
+
+    cmd = launch_cmd(settings)
+    args = " ".join(f'"{a}"' if " " in a or a.endswith(".py") else a for a in cmd[1:])
+
+    def q(s: str) -> str:
+        return "'" + str(s).replace("'", "''") + "'"
+
+    ps = (
+        f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({q(link)});"
+        f"$s.TargetPath={q(cmd[0])};$s.Arguments={q(args)};"
+        f"$s.WorkingDirectory={q(DATA_DIR if FROZEN else HERE)};$s.Description={q(description)};"
+        + (f"$s.IconLocation={q(sys.executable + ',0')};" if FROZEN else "")
+        + "$s.Save()"
+    )
+    enc = base64.b64encode(ps.encode("utf-16-le")).decode()
+    subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+        creationflags=0x08000000, check=False,
+    )
 
 DEFAULT_CONFIG = {
     "voice": "en-IN-NeerjaNeural",
@@ -697,13 +736,13 @@ class App:
         update_config(rate=f"{new:+d}%")
         self.announce(f"Speed {new:+d} percent")
 
-    def open_settings(self) -> None:
+    @staticmethod
+    def open_settings() -> None:
         import subprocess
 
-        pythonw = Path(sys.executable).with_name("pythonw.exe")
         subprocess.Popen(
-            [str(pythonw), str(HERE / "readaloud_gui.py")],
-            cwd=str(HERE),
+            launch_cmd(settings=True),
+            cwd=str(DATA_DIR),
             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
         )
 
@@ -845,8 +884,15 @@ def main() -> None:
         lock.bind(("127.0.0.1", LOCK_PORT))
     except OSError:
         log.info("already running; exiting")
+        if FROZEN:  # double-clicking the exe again opens settings instead of doing nothing
+            App.open_settings()
         return
+    first_run = not CONFIG_PATH.exists()
     load_config()  # writes config.json on first run
+    if FROZEN and first_run:
+        programs = Path(os.environ["APPDATA"]) / r"Microsoft\Windows\Start Menu\Programs"
+        make_shortcut(programs / "ReadAloud.lnk", False, "Start ReadAloud (hotkey text-to-speech)")
+        make_shortcut(programs / "ReadAloud Settings.lnk", True, "ReadAloud settings")
     try:
         import ctypes
 
@@ -861,7 +907,9 @@ def main() -> None:
     Overlay(root, app.reader)
     bind_hotkeys(app)
     threading.Thread(target=serve, args=(lock, app), daemon=True).start()
-    log.info("ReadAloud started")
+    log.info("ReadAloud %s started", __version__)
+    if FROZEN and first_run:
+        app.open_settings()  # show people it's running and how to use it
     root.mainloop()
 
 

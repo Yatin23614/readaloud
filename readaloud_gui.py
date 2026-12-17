@@ -20,13 +20,9 @@ import keyboard
 
 import readaloud as ra
 
-HERE = ra.HERE
-VOICE_CACHE = HERE / "voices_cache.json"
-SCRIPT = HERE / "readaloud.py"
-PYTHONW = Path(sys.executable).with_name("pythonw.exe")
+VOICE_CACHE = ra.DATA_DIR / "voices_cache.json"
 STARTUP_LNK = Path(os.environ["APPDATA"]) / r"Microsoft\Windows\Start Menu\Programs\Startup\ReadAloud.lnk"
 GUI_LOCK_PORT = ra.LOCK_PORT + 1
-NO_WINDOW = 0x08000000
 DEFAULT_PREVIEW = "Hello! This is how I sound when reading your text."
 
 ACTION_LABELS = {
@@ -69,7 +65,7 @@ class SettingsApp:
         self.hotkey_vars: dict[str, tk.StringVar] = {}
         self.record_buttons: dict[str, ttk.Button] = {}
 
-        root.title("ReadAloud Settings")
+        root.title(f"ReadAloud Settings  ·  v{ra.__version__}")
         root.geometry("760x640")
         root.minsize(660, 560)
         try:
@@ -307,7 +303,7 @@ class SettingsApp:
         ttk.Separator(f).pack(fill="x", pady=10)
         b = ttk.Frame(f)
         b.pack(anchor="w")
-        ttk.Button(b, text="Open ReadAloud folder", command=lambda: os.startfile(HERE)).pack(side="left")
+        ttk.Button(b, text="Open settings folder", command=lambda: os.startfile(ra.DATA_DIR)).pack(side="left")
         ttk.Button(b, text="Open log", command=self.open_log).pack(side="left", padx=6)
         ttk.Button(b, text="Refresh voice list", command=lambda: threading.Thread(
             target=self._load_voices, kwargs={"refresh": True}, daemon=True).start()).pack(side="left")
@@ -405,13 +401,7 @@ class SettingsApp:
 
     def _set_startup(self, enabled: bool) -> None:
         if enabled and not STARTUP_LNK.exists():
-            ps = (
-                f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{STARTUP_LNK}');"
-                f"$s.TargetPath='{PYTHONW}';"
-                f"$s.Arguments=[char]34+'{SCRIPT}'+[char]34;"
-                f"$s.WorkingDirectory='{HERE}';$s.Save()"
-            )
-            subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=NO_WINDOW, check=False)
+            ra.make_shortcut(STARTUP_LNK, settings=False, description="Start ReadAloud at sign-in")
         elif not enabled and STARTUP_LNK.exists():
             STARTUP_LNK.unlink()
 
@@ -535,7 +525,7 @@ class SettingsApp:
         if self.running:
             return
         subprocess.Popen(
-            [str(PYTHONW), str(SCRIPT)], cwd=str(HERE),
+            ra.launch_cmd(), cwd=str(ra.DATA_DIR),
             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
         )
         self.msg_var.set("Started")
@@ -646,6 +636,12 @@ def main() -> None:
     except (AttributeError, OSError):
         pass
     root = tk.Tk()
+    icon = Path(getattr(sys, "_MEIPASS", ra.HERE)) / "assets" / "readaloud.ico"
+    if icon.exists():
+        try:
+            root.iconbitmap(default=str(icon))
+        except tk.TclError:
+            pass
     SettingsApp(root)
     root.mainloop()
 

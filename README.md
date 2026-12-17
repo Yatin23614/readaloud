@@ -23,13 +23,26 @@ to Microsoft to generate the audio.** Don't use it on passwords or confidential 
 Nothing else is sent anywhere. The settings window talks to the background service only
 over `127.0.0.1` (localhost).
 
-## Requirements
+## Download (easiest: no Python needed)
 
+1. Download **`ReadAloud.exe`** from the [latest release](https://github.com/Yatin23614/readaloud/releases/latest).
+2. Put it somewhere permanent (for example `Documents\ReadAloud\`) and double-click it.
+3. On first run it adds **ReadAloud** and **ReadAloud Settings** to the Start Menu and opens the settings window.
+   Then select text anywhere and press **Ctrl+Alt+R**.
+
+The exe isn't code-signed, so Windows SmartScreen may say *"Windows protected your PC"*.
+Click **More info → Run anyway**. To verify the download, compare its SHA256 with the
+`.sha256` file on the release page: `Get-FileHash .\ReadAloud.exe`.
+
+The exe keeps its settings and log in `%APPDATA%\ReadAloud`. To start it with Windows,
+tick *Start ReadAloud when I sign in* in Settings → Options.
+
+## Install from source (Python)
+
+Requirements:
 - Windows 10 or 11
 - [Python 3.10+](https://www.python.org/downloads/windows/) (tick **"Add python.exe to PATH"** when installing)
 - An internet connection
-
-## Install
 
 1. Download this repository: **Code → Download ZIP**, then extract it somewhere permanent, for example `Documents\ReadAloud`.
    You can also use `git clone https://github.com/Yatin23614/readaloud.git`.
@@ -88,11 +101,24 @@ python readaloud.py --say "Hello"      # test the current voice
 
 ## Uninstall
 
+**Source install:** run the uninstaller, then delete the folder. It stops ReadAloud and removes its shortcuts.
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
-This stops ReadAloud and removes its shortcuts. Then delete the folder.
+**Exe:**
+1. Quit ReadAloud (Ctrl+Alt+Shift+Q).
+2. Delete `ReadAloud.exe`.
+3. Delete the **ReadAloud** and **ReadAloud Settings** shortcuts in the Start Menu folder (`Win+R` → `shell:programs`).
+4. Delete any ReadAloud shortcut in `shell:startup`.
+5. Delete the `%APPDATA%\ReadAloud` folder.
+
+## Build the exe yourself
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1   # -> dist\ReadAloud.exe
+```
 
 ## Credits
 
