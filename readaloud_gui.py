@@ -1,0 +1,654 @@
+"""ReadAloud Settings: control playback and edit voice, sound and hotkeys.
+
+Run with:  pythonw readaloud_gui.py   (or press Ctrl+Alt+O while ReadAloud is running)
+"""
+import asyncio
+import json
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+
+import edge_tts
+import keyboard
+
+import readaloud as ra
+
+HERE = ra.HERE
+VOICE_CACHE = HERE / "voices_cache.json"
+SCRIPT = HERE / "readaloud.py"
+PYTHONW = Path(sys.executable).with_name("pythonw.exe")
+STARTUP_LNK = Path(os.environ["APPDATA"]) / r"Microsoft\Windows\Start Menu\Programs\Startup\ReadAloud.lnk"
+GUI_LOCK_PORT = ra.LOCK_PORT + 1
+NO_WINDOW = 0x08000000
+DEFAULT_PREVIEW = "Hello! This is how I sound when reading your text."
+
+ACTION_LABELS = {
+    "read_selection": "Read selected text",
+    "read_clipboard": "Read clipboard",
+    "pause_resume": "Pause / resume",
+    "stop": "Stop",
+    "next_voice": "Next favorite voice",
+    "faster": "Faster",
+    "slower": "Slower",
+    "open_settings": "Open this window",
+    "quit": "Quit ReadAloud",
+}
+
+
+def has_modifier(combo: str) -> bool:
+    parts = [p.strip() for p in combo.split("+")]
+    if len(parts) == 1 and re.fullmatch(r"f\d{1,2}", parts[0]):
+        return True
+    return any(m in p for p in parts for m in ("ctrl", "alt", "windows"))
+
+
+def parse_hz(value: str) -> int:
+    m = re.fullmatch(r"\s*([+-]?\d+)\s*Hz\s*", value or "")
+    return int(m.group(1)) if m else 0
+
+
+class SettingsApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self._ui_q: queue.Queue = queue.Queue()
+        self.cfg = ra.load_config()
+        self.cfg_mtime = self._mtime()
+        self.voices: list[dict] = []
+        self.filtered: list[str] = []
+        self.running = False
+        self.dirty = False
+        self._loading = False
+        self.recording: str | None = None
+        self.hotkey_vars: dict[str, tk.StringVar] = {}
+        self.record_buttons: dict[str, ttk.Button] = {}
+
+        root.title("ReadAloud Settings")
+        root.geometry("760x640")
+        root.minsize(660, 560)
+        try:
+            ttk.Style().theme_use("vista")
+        except tk.TclError:
+            pass
+
+        self.status_var = tk.StringVar(value="Checking…")
+        self.msg_var = tk.StringVar()
+        self.voice_var = tk.StringVar()
+        self.rate_var = tk.IntVar()
+        self.pitch_var = tk.IntVar()
+        self.volume_var = tk.IntVar()
+        self.step_var = tk.IntVar()
+        self.restore_var = tk.BooleanVar()
+        self.announce_var = tk.BooleanVar()
+        self.startup_var = tk.BooleanVar(value=STARTUP_LNK.exists())
+        self.preview_var = tk.StringVar(value=DEFAULT_PREVIEW)
+        self.markdown_var = tk.BooleanVar()
+        self.code_var = tk.StringVar()
+        self.overlay_var = tk.BooleanVar()
+        self.highlight_var = tk.StringVar()
+        self.font_var = tk.IntVar()
+
+        nb = ttk.Notebook(root)
+        nb.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+        self._build_control(nb)
+        self._build_voice(nb)
+        self._build_hotkeys(nb)
+        self._build_options(nb)
+
+        bar = ttk.Frame(root, padding=(10, 8))
+        bar.pack(fill="x")
+        ttk.Label(bar, textvariable=self.msg_var, foreground="#555").pack(side="left")
+        ttk.Button(bar, text="Save & apply", command=self.save).pack(side="right")
+        ttk.Button(bar, text="Revert", command=self.revert).pack(side="right", padx=6)
+
+        for var in (self.voice_var, self.rate_var, self.pitch_var, self.volume_var, self.step_var,
+                    self.restore_var, self.announce_var, self.startup_var, self.markdown_var,
+                    self.code_var, self.overlay_var, self.highlight_var, self.font_var,
+                    *self.hotkey_vars.values()):
+            var.trace_add("write", self._changed)
+
+        self._fill_from_config()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._drain_ui()
+        threading.Thread(target=self._load_voices, daemon=True).start()
+        self._poll()
+
+    # ------------------------------------------------------------ thread -> UI hand-off
+    def _ui(self, fn) -> None:
+        """Queue fn to run on the Tk main thread (Tk must not be touched from workers)."""
+        self._ui_q.put(fn)
+
+    def _drain_ui(self) -> None:
+        while True:
+            try:
+                fn = self._ui_q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except tk.TclError:
+                pass
+        self.root.after(50, self._drain_ui)
+
+    # ------------------------------------------------------------ layout
+    def _build_control(self, nb: ttk.Notebook) -> None:
+        f = ttk.Frame(nb, padding=12)
+        nb.add(f, text="Control")
+
+        svc = ttk.LabelFrame(f, text="Background service", padding=10)
+        svc.pack(fill="x")
+        self.status_label = ttk.Label(svc, textvariable=self.status_var, font=("Segoe UI", 10, "bold"))
+        self.status_label.pack(side="left")
+        ttk.Button(svc, text="Stop service", command=self.stop_service).pack(side="right")
+        ttk.Button(svc, text="Restart", command=self.restart_service).pack(side="right", padx=6)
+        ttk.Button(svc, text="Start", command=self.start_service).pack(side="right")
+
+        box = ttk.LabelFrame(f, text="Read text (uses the voice and sound settings shown, even before saving)", padding=10)
+        box.pack(fill="both", expand=True, pady=(10, 0))
+        wrap = ttk.Frame(box)
+        wrap.pack(fill="both", expand=True)
+        self.text = tk.Text(wrap, height=10, wrap="word", font=("Segoe UI", 10), undo=True)
+        sb = ttk.Scrollbar(wrap, command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.text.insert("1.0", "Type or paste text here, then press Read.")
+
+        row = ttk.Frame(box)
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Button(row, text="▶  Read", command=self.read_text).pack(side="left")
+        ttk.Button(row, text="Read clipboard", command=self.read_clipboard).pack(side="left", padx=6)
+        ttk.Button(row, text="⏯  Pause / resume", command=lambda: self.command("pause_resume")).pack(side="left")
+        ttk.Button(row, text="■  Stop", command=lambda: self.command("stop")).pack(side="left", padx=6)
+
+    def _build_voice(self, nb: ttk.Notebook) -> None:
+        f = ttk.Frame(nb, padding=12)
+        nb.add(f, text="Voice")
+        f.columnconfigure(0, weight=3)
+        f.columnconfigure(1, weight=2)
+        f.rowconfigure(1, weight=1)
+
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Label(top, text="Current voice:").pack(side="left")
+        ttk.Label(top, textvariable=self.voice_var, font=("Segoe UI", 10, "bold")).pack(side="left", padx=6)
+
+        # all voices
+        lf = ttk.LabelFrame(f, text="All voices", padding=8)
+        lf.grid(row=1, column=0, sticky="nsew", pady=8, padx=(0, 6))
+        flt = ttk.Frame(lf)
+        flt.pack(fill="x")
+        ttk.Label(flt, text="Language").pack(side="left")
+        self.locale_var = tk.StringVar(value=self.cfg["voice"][:5])
+        self.locale_box = ttk.Combobox(flt, textvariable=self.locale_var, width=9, state="readonly")
+        self.locale_box.pack(side="left", padx=4)
+        self.locale_box.bind("<<ComboboxSelected>>", lambda e: self._filter_voices())
+        ttk.Label(flt, text="Search").pack(side="left", padx=(6, 2))
+        self.search_var = tk.StringVar()
+        ttk.Entry(flt, textvariable=self.search_var, width=12).pack(side="left", fill="x", expand=True)
+        self.search_var.trace_add("write", lambda *a: self._filter_voices())
+
+        lw = ttk.Frame(lf)
+        lw.pack(fill="both", expand=True, pady=6)
+        self.voice_list = tk.Listbox(lw, height=12, exportselection=False, font=("Segoe UI", 10))
+        vsb = ttk.Scrollbar(lw, command=self.voice_list.yview)
+        self.voice_list.configure(yscrollcommand=vsb.set)
+        self.voice_list.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.voice_list.insert("end", "Loading voices…")
+        self.voice_list.bind("<Double-Button-1>", lambda e: self.use_voice(self._selected(self.voice_list, self.filtered)))
+
+        b = ttk.Frame(lf)
+        b.pack(fill="x")
+        ttk.Button(b, text="Use", command=lambda: self.use_voice(self._selected(self.voice_list, self.filtered))).pack(side="left")
+        ttk.Button(b, text="Preview", command=lambda: self.preview(self._selected(self.voice_list, self.filtered))).pack(side="left", padx=4)
+        ttk.Button(b, text="★ Add to favorites", command=self.add_favorite).pack(side="left")
+
+        # favorites
+        ff = ttk.LabelFrame(f, text="Favorites (Ctrl+Alt+V cycles these)", padding=8)
+        ff.grid(row=1, column=1, sticky="nsew", pady=8)
+        self.fav_list = tk.Listbox(ff, height=12, exportselection=False, font=("Segoe UI", 10))
+        self.fav_list.pack(fill="both", expand=True)
+        self.fav_list.bind("<Double-Button-1>", lambda e: self.use_voice(self._fav_selected()))
+        fb = ttk.Frame(ff)
+        fb.pack(fill="x", pady=(6, 0))
+        for text, cmd in (("Use", lambda: self.use_voice(self._fav_selected())),
+                          ("Preview", lambda: self.preview(self._fav_selected())),
+                          ("↑", lambda: self.move_favorite(-1)),
+                          ("↓", lambda: self.move_favorite(1)),
+                          ("Remove", self.remove_favorite)):
+            ttk.Button(fb, text=text, command=cmd, width=8 if len(text) > 1 else 3).pack(side="left", padx=(0, 3))
+
+        # sound
+        sf = ttk.LabelFrame(f, text="Sound", padding=8)
+        sf.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self._slider(sf, 0, "Speed", self.rate_var, -50, 100, "%", 0)
+        self._slider(sf, 1, "Pitch", self.pitch_var, -50, 50, " Hz", 0)
+        self._slider(sf, 2, "Volume", self.volume_var, 0, 100, "%", 100)
+        ttk.Label(sf, text="Preview text").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(sf, textvariable=self.preview_var).grid(row=3, column=1, sticky="ew", padx=6, pady=(6, 0))
+        ttk.Button(sf, text="Preview", command=lambda: self.preview(self.voice_var.get())).grid(row=3, column=2, columnspan=2, pady=(6, 0))
+
+    def _slider(self, parent, row, label, var, lo, hi, unit, default) -> None:
+        parent.columnconfigure(1, weight=1)
+        ttk.Label(parent, text=label, width=8).grid(row=row, column=0, sticky="w")
+        scale = ttk.Scale(parent, from_=lo, to=hi, orient="horizontal",
+                          command=lambda v: var.set(int(round(float(v)))))
+        scale.grid(row=row, column=1, sticky="ew", padx=6, pady=2)
+        value = ttk.Label(parent, width=8, anchor="e")
+        value.grid(row=row, column=2)
+
+        def sync(*_):
+            v = var.get()
+            value.config(text=(f"{v:+d}" if lo < 0 else f"{v}") + unit)
+            if abs(scale.get() - v) >= 1:
+                scale.set(v)
+
+        var.trace_add("write", sync)
+        sync()
+        ttk.Button(parent, text="Reset", width=6, command=lambda: var.set(default)).grid(row=row, column=3, padx=(6, 0))
+
+    def _build_hotkeys(self, nb: ttk.Notebook) -> None:
+        f = ttk.Frame(nb, padding=12)
+        nb.add(f, text="Hotkeys")
+        ttk.Label(
+            f,
+            text="Click Record, then press the new key combination and let go. Esc cancels. "
+                 "Hotkeys are paused while recording and take effect when you press Save & apply.",
+            wraplength=640, justify="left",
+        ).grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 12))
+        for i, (name, label) in enumerate(ACTION_LABELS.items(), start=1):
+            var = tk.StringVar()
+            self.hotkey_vars[name] = var
+            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=4)
+            ttk.Entry(f, textvariable=var, width=28, state="readonly").grid(row=i, column=1, padx=8)
+            btn = ttk.Button(f, text="Record", width=12, command=lambda n=name: self.record(n))
+            btn.grid(row=i, column=2)
+            self.record_buttons[name] = btn
+            ttk.Button(f, text="Clear", width=7, command=lambda v=var: v.set("")).grid(row=i, column=3, padx=4)
+            ttk.Button(f, text="Default", width=8,
+                       command=lambda n=name, v=var: v.set(ra.DEFAULT_CONFIG["hotkeys"].get(n, ""))).grid(row=i, column=4)
+
+    def _build_options(self, nb: ttk.Notebook) -> None:
+        f = ttk.Frame(nb, padding=12)
+        nb.add(f, text="Options")
+        ttk.Checkbutton(f, text="Start ReadAloud when I sign in to Windows", variable=self.startup_var).pack(anchor="w", pady=3)
+        ttk.Checkbutton(f, text="Restore my clipboard after reading a selection (text only)", variable=self.restore_var).pack(anchor="w", pady=3)
+        ttk.Checkbutton(f, text="Announce voice and speed changes out loud", variable=self.announce_var).pack(anchor="w", pady=3)
+        row = ttk.Frame(f)
+        row.pack(anchor="w", pady=8)
+        ttk.Label(row, text="Faster / Slower hotkey step (%)").pack(side="left")
+        ttk.Spinbox(row, from_=1, to=50, width=5, textvariable=self.step_var).pack(side="left", padx=6)
+
+        rd = ttk.LabelFrame(f, text="Reading", padding=10)
+        rd.pack(fill="x", pady=(6, 0))
+        ttk.Checkbutton(rd, text="Clean up Markdown (don't speak #, **, backticks; say \"link to …\" for URLs)",
+                        variable=self.markdown_var).grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Label(rd, text="Code blocks").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Combobox(rd, textvariable=self.code_var, state="readonly", width=34,
+                     values=["announce", "skip", "read"]).grid(row=1, column=1, sticky="w", padx=6)
+        ttk.Label(rd, foreground="#666",
+                  text="announce = say “Code block in Python, 12 lines”;  skip = silent;  read = read the code"
+                  ).grid(row=2, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(rd, text="Show the reading window with highlighting",
+                        variable=self.overlay_var).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 2))
+        ttk.Label(rd, text="Highlight").grid(row=4, column=0, sticky="w", pady=2)
+        ttk.Combobox(rd, textvariable=self.highlight_var, state="readonly", width=34,
+                     values=["both", "word", "sentence", "none"]).grid(row=4, column=1, sticky="w", padx=6)
+        ttk.Label(rd, text="Window font size").grid(row=5, column=0, sticky="w", pady=2)
+        ttk.Spinbox(rd, from_=9, to=28, width=5, textvariable=self.font_var).grid(row=5, column=1, sticky="w", padx=6)
+
+        ttk.Separator(f).pack(fill="x", pady=10)
+        b = ttk.Frame(f)
+        b.pack(anchor="w")
+        ttk.Button(b, text="Open ReadAloud folder", command=lambda: os.startfile(HERE)).pack(side="left")
+        ttk.Button(b, text="Open log", command=self.open_log).pack(side="left", padx=6)
+        ttk.Button(b, text="Refresh voice list", command=lambda: threading.Thread(
+            target=self._load_voices, kwargs={"refresh": True}, daemon=True).start()).pack(side="left")
+        ttk.Label(
+            f, foreground="#666", wraplength=640, justify="left",
+            text="Privacy: the text you read is sent to Microsoft's online speech service to make the audio.",
+        ).pack(anchor="w", pady=(16, 0))
+
+    # ------------------------------------------------------------ config <-> widgets
+    def _mtime(self) -> float:
+        try:
+            return ra.CONFIG_PATH.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _changed(self, *_) -> None:
+        if not self._loading:
+            self.dirty = True
+            self.msg_var.set("Unsaved changes")
+
+    def _fill_from_config(self) -> None:
+        self._loading = True
+        c = self.cfg
+        self.voice_var.set(c["voice"])
+        self.rate_var.set(ra.parse_rate(c["rate"]))
+        self.pitch_var.set(parse_hz(c["pitch"]))
+        self.volume_var.set(int(round(float(c.get("volume", 1.0)) * 100)))
+        self.step_var.set(int(c.get("rate_step_percent", 10)))
+        self.restore_var.set(bool(c.get("restore_clipboard", True)))
+        self.announce_var.set(bool(c.get("announce_changes", True)))
+        self.startup_var.set(STARTUP_LNK.exists())
+        self.markdown_var.set(bool(c.get("clean_markdown", True)))
+        self.code_var.set(c.get("code_blocks", "announce"))
+        self.overlay_var.set(bool(c.get("show_overlay", True)))
+        self.highlight_var.set(c.get("highlight", "both"))
+        self.font_var.set(int(c.get("overlay_font_size", 13)))
+        self.fav_list.delete(0, "end")
+        for v in c.get("favorite_voices", []):
+            self.fav_list.insert("end", v)
+        for name, var in self.hotkey_vars.items():
+            var.set(c["hotkeys"].get(name, ""))
+        self._loading = False
+        self.dirty = False
+
+    def _collect(self) -> dict:
+        return {
+            "voice": self.voice_var.get(),
+            "favorite_voices": list(self.fav_list.get(0, "end")),
+            "rate": f"{self.rate_var.get():+d}%",
+            "pitch": f"{self.pitch_var.get():+d}Hz",
+            "volume": round(self.volume_var.get() / 100, 2),
+            "rate_step_percent": max(1, min(50, int(self.step_var.get() or 10))),
+            "restore_clipboard": self.restore_var.get(),
+            "announce_changes": self.announce_var.get(),
+            "clean_markdown": self.markdown_var.get(),
+            "code_blocks": self.code_var.get() or "announce",
+            "show_overlay": self.overlay_var.get(),
+            "highlight": self.highlight_var.get() or "both",
+            "overlay_font_size": max(9, min(28, int(self.font_var.get() or 13))),
+            "hotkeys": {n: v.get() for n, v in self.hotkey_vars.items()},
+        }
+
+    def _overrides(self, voice: str | None = None) -> dict:
+        return {
+            "voice": voice or self.voice_var.get(),
+            "rate": f"{self.rate_var.get():+d}%",
+            "pitch": f"{self.pitch_var.get():+d}Hz",
+            "volume": self.volume_var.get() / 100,
+        }
+
+    def save(self) -> None:
+        combos = [v.get() for v in self.hotkey_vars.values() if v.get()]
+        dupes = sorted({c for c in combos if combos.count(c) > 1})
+        if dupes:
+            messagebox.showerror("Duplicate hotkeys", "These are used more than once:\n" + "\n".join(dupes))
+            return
+        cfg = ra.load_config()
+        cfg.update(self._collect())
+        ra.save_config(cfg)
+        self.cfg = cfg
+        self.cfg_mtime = self._mtime()
+        self._set_startup(self.startup_var.get())
+        self.dirty = False
+        if self.running:
+            self.command("rebind", quiet=True)
+            self.msg_var.set("Saved and applied")
+        else:
+            self.msg_var.set("Saved. Start the service to use the hotkeys.")
+
+    def revert(self) -> None:
+        self.cfg = ra.load_config()
+        self.cfg_mtime = self._mtime()
+        self._fill_from_config()
+        self.msg_var.set("Reverted to saved settings")
+
+    def _set_startup(self, enabled: bool) -> None:
+        if enabled and not STARTUP_LNK.exists():
+            ps = (
+                f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{STARTUP_LNK}');"
+                f"$s.TargetPath='{PYTHONW}';"
+                f"$s.Arguments=[char]34+'{SCRIPT}'+[char]34;"
+                f"$s.WorkingDirectory='{HERE}';$s.Save()"
+            )
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=NO_WINDOW, check=False)
+        elif not enabled and STARTUP_LNK.exists():
+            STARTUP_LNK.unlink()
+
+    # ------------------------------------------------------------ voices
+    def _load_voices(self, refresh: bool = False) -> None:
+        try:
+            if VOICE_CACHE.exists() and not refresh:
+                voices = json.loads(VOICE_CACHE.read_text(encoding="utf-8"))
+            else:
+                raw = asyncio.run(edge_tts.list_voices())
+                voices = sorted(
+                    ({"name": v["ShortName"], "gender": v["Gender"], "locale": v["Locale"]} for v in raw),
+                    key=lambda v: v["name"],
+                )
+                VOICE_CACHE.write_text(json.dumps(voices), encoding="utf-8")
+        except Exception as exc:  # network down etc.
+            err = str(exc)
+            self._ui(lambda: self.msg_var.set(f"Could not load voices: {err}"))
+            return
+        self._ui(lambda: self._voices_loaded(voices))
+
+    def _voices_loaded(self, voices: list[dict]) -> None:
+        self.voices = voices
+        locales = sorted({v["locale"] for v in voices})
+        self.locale_box["values"] = ["All", *locales]
+        if self.locale_var.get() not in locales:
+            self.locale_var.set("All")
+        self._filter_voices()
+
+    def _filter_voices(self) -> None:
+        if not self.voices:
+            return
+        loc = self.locale_var.get()
+        q = self.search_var.get().strip().lower()
+        items = [v for v in self.voices
+                 if (loc == "All" or v["locale"] == loc) and q in v["name"].lower()]
+        self.filtered = [v["name"] for v in items]
+        self.voice_list.delete(0, "end")
+        for v in items:
+            self.voice_list.insert("end", f'{v["name"]}   ({v["gender"]})')
+
+    def _selected(self, listbox: tk.Listbox, names: list[str]) -> str | None:
+        sel = listbox.curselection()
+        if not sel or sel[0] >= len(names):
+            self.msg_var.set("Select a voice first")
+            return None
+        return names[sel[0]]
+
+    def _fav_selected(self) -> str | None:
+        return self._selected(self.fav_list, list(self.fav_list.get(0, "end")))
+
+    def use_voice(self, voice: str | None) -> None:
+        if voice:
+            self.voice_var.set(voice)
+
+    def add_favorite(self) -> None:
+        voice = self._selected(self.voice_list, self.filtered)
+        if voice and voice not in self.fav_list.get(0, "end"):
+            self.fav_list.insert("end", voice)
+            self._changed()
+
+    def move_favorite(self, delta: int) -> None:
+        sel = self.fav_list.curselection()
+        if not sel:
+            return
+        i, j = sel[0], sel[0] + delta
+        if 0 <= j < self.fav_list.size():
+            item = self.fav_list.get(i)
+            self.fav_list.delete(i)
+            self.fav_list.insert(j, item)
+            self.fav_list.selection_set(j)
+            self._changed()
+
+    def remove_favorite(self) -> None:
+        sel = self.fav_list.curselection()
+        if sel:
+            self.fav_list.delete(sel[0])
+            self._changed()
+
+    # ------------------------------------------------------------ service
+    def command(self, cmd: str, quiet: bool = False, **extra) -> dict | None:
+        try:
+            return ra.send_command({"cmd": cmd, **extra}, timeout=2)
+        except (OSError, ValueError):
+            if not quiet:
+                self.msg_var.set("ReadAloud isn't running. Click Start on the Control tab.")
+            return None
+
+    def speak(self, text: str, voice: str | None = None, overlay: bool = True) -> None:
+        if not text.strip():
+            return
+        msg = {"cmd": "speak", "text": text, "overrides": self._overrides(voice), "overlay": overlay}
+        try:
+            ra.send_command(msg, timeout=2)
+        except OSError:
+            self.msg_var.set("Starting ReadAloud…")
+            self.start_service()
+            self.root.after(2500, lambda: self._retry(msg))
+
+    def _retry(self, msg: dict) -> None:
+        try:
+            ra.send_command(msg, timeout=2)
+            self.msg_var.set("")
+        except OSError:
+            self.msg_var.set("Could not reach ReadAloud. See the log on the Options tab.")
+
+    def preview(self, voice: str | None) -> None:
+        if voice:
+            self.speak(self.preview_var.get() or DEFAULT_PREVIEW, voice, overlay=False)
+
+    def read_text(self) -> None:
+        self.speak(self.text.get("1.0", "end"))
+
+    def read_clipboard(self) -> None:
+        try:
+            self.speak(self.root.clipboard_get())
+        except tk.TclError:
+            self.msg_var.set("The clipboard has no text")
+
+    def start_service(self) -> None:
+        if self.running:
+            return
+        subprocess.Popen(
+            [str(PYTHONW), str(SCRIPT)], cwd=str(HERE),
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        self.msg_var.set("Started")
+
+    def stop_service(self) -> None:
+        if self.command("quit") is not None:
+            self.msg_var.set("Stopped")
+
+    def restart_service(self) -> None:
+        self.command("quit", quiet=True)
+        self.running = False
+        self.root.after(1200, self.start_service)
+
+    def _poll(self) -> None:
+        def worker():
+            try:
+                state = ra.send_command({"cmd": "status"}, timeout=0.5).get("state", "idle")
+                running = True
+            except (OSError, ValueError):
+                state, running = None, False
+            self._ui(lambda: self._show_status(running, state))
+
+        threading.Thread(target=worker, daemon=True).start()
+        m = self._mtime()
+        if m != self.cfg_mtime and not self.dirty and not self.recording:
+            # the service changed config.json (e.g. Ctrl+Alt+V or speed hotkeys)
+            self.cfg = ra.load_config()
+            self.cfg_mtime = m
+            self._fill_from_config()
+        self.root.after(1000, self._poll)
+
+    def _show_status(self, running: bool, state: str | None) -> None:
+        self.running = running
+        if running:
+            self.status_var.set(f"● Running  ·  {state}")
+            self.status_label.configure(foreground="#1a7f37")
+        else:
+            self.status_var.set("○ Not running")
+            self.status_label.configure(foreground="#b42318")
+
+    # ------------------------------------------------------------ hotkey recording
+    def record(self, name: str) -> None:
+        if self.recording:
+            return
+        self.recording = name
+        self.record_buttons[name].configure(text="Press keys…")
+        self.msg_var.set("Press the new combination, then let go (Esc cancels)")
+        self.command("unbind", quiet=True)
+
+        def worker():
+            try:
+                combo = keyboard.read_hotkey(suppress=False)
+            except Exception:
+                combo = None
+            self._ui(lambda: self._recorded(name, combo))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _recorded(self, name: str, combo: str | None) -> None:
+        self.recording = None
+        self.record_buttons[name].configure(text="Record")
+        self.command("rebind", quiet=True)
+        if not combo or combo == "esc":
+            self.msg_var.set("Recording cancelled")
+            return
+        if not has_modifier(combo) and not messagebox.askyesno(
+            "No modifier key",
+            f"“{combo}” has no Ctrl, Alt or Windows key, so it will fire while you type "
+            "in other apps.\n\nUse it anyway?",
+        ):
+            self.msg_var.set("Recording cancelled")
+            return
+        for other, var in self.hotkey_vars.items():
+            if other != name and var.get() == combo:
+                messagebox.showwarning("Already used", f"{combo} is already used for “{ACTION_LABELS[other]}”.")
+                return
+        self.hotkey_vars[name].set(combo)
+
+    # ------------------------------------------------------------ misc
+    def open_log(self) -> None:
+        if ra.LOG_PATH.exists():
+            os.startfile(ra.LOG_PATH)
+        else:
+            self.msg_var.set("No log yet")
+
+    def on_close(self) -> None:
+        if self.recording:
+            self.command("rebind", quiet=True)
+        if self.dirty:
+            answer = messagebox.askyesnocancel("Unsaved changes", "Save your changes before closing?")
+            if answer is None:
+                return
+            if answer:
+                self.save()
+        self.root.destroy()
+
+
+def main() -> None:
+    lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        lock.bind(("127.0.0.1", GUI_LOCK_PORT))  # one settings window at a time
+    except OSError:
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+    root = tk.Tk()
+    SettingsApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

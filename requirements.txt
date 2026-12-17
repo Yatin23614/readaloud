@@ -1,0 +1,4 @@
+edge-tts>=7.0
+keyboard>=0.13.5
+pyperclip>=1.8
+pygame>=2.1

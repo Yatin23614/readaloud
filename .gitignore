@@ -1,0 +1,13 @@
+# per-user state, created at runtime
+config.json
+readaloud.log
+voices_cache.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+build/
+dist/
+*.spec
