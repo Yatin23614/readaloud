@@ -18,7 +18,7 @@ log = logging.getLogger("readaloud")
 TEXT_PATTERN = 10014  # UIA_TextPatternId
 START, END = 0, 1  # TextPatternRangeEndpoint
 MAX_GAP = 250  # characters a word may be from the previous one before we call it lost
-MARK_COLOR, MARK_ALPHA = "#ffd54f", 0.42
+MARK_COLOR, MARK_ALPHA = "#ffd60a", 0.38  # soft highlighter yellow, rounded (glass style)
 
 
 class SourceHighlighter:
@@ -30,6 +30,7 @@ class SourceHighlighter:
         self.rects: list = []  # screen rectangles of the current word (written by the worker)
         self._marks: list = []
         self._drawn: list = []
+        self.src_root = 0  # top-level window of the app being read from
         threading.Thread(target=self._worker, daemon=True, name="highlight").start()
         root.after(30, self._paint)
 
@@ -73,6 +74,7 @@ class SourceHighlighter:
                     arg.put(False)
 
         sel = pending = None
+        pending_root = 0
         last = None  # range of the last word found
         last_key = last_s0 = None
         while True:
@@ -81,6 +83,9 @@ class SourceHighlighter:
                     kind, arg = self._req.get_nowait()
                     if kind == "capture":
                         try:
+                            import ctypes
+
+                            pending_root = ctypes.windll.user32.GetForegroundWindow()
                             pending = self._selection_range()
                         except Exception:
                             log.exception("could not read the selection via UI Automation")
@@ -88,6 +93,7 @@ class SourceHighlighter:
                         arg.put(pending is not None)
                     elif kind == "attach":
                         sel, self.doc, pending = pending, arg, None
+                        self.src_root = pending_root
                         last = last_key = last_s0 = None
                         self.rects = []
             except queue.Empty:
@@ -224,11 +230,30 @@ class SourceHighlighter:
             u.SetWindowLongW(hwnd, -20, ex | 0x80000 | 0x20 | 0x08000000 | 0x80)
         except (AttributeError, OSError):
             pass
+        try:
+            import glass
+
+            glass.round_corners(m, small=True)
+        except Exception:
+            pass
         return m
+
+    def _uncovered(self, rect) -> bool:
+        """True if the app being read is what's actually visible at this word (not covered)."""
+        import ctypes
+        import ctypes.wintypes as wt
+
+        if not self.src_root:
+            return True
+        x, y, w, h = rect
+        u = ctypes.windll.user32
+        # markers are click-through, so WindowFromPoint looks straight past them
+        hit = u.WindowFromPoint(wt.POINT(x + w // 2, y + h // 2))
+        return bool(hit) and u.GetAncestor(hit, 2) == self.src_root  # GA_ROOT
 
     def _paint(self) -> None:
         try:
-            rects = list(self.rects)
+            rects = [r for r in self.rects if self._uncovered(r)]
             if rects != self._drawn:
                 self._drawn = rects
                 while len(self._marks) < len(rects):

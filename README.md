@@ -11,7 +11,9 @@ read as "link to example.com", and code blocks are announced ("Code block in Pyt
 
 - **Natural voices:** 300+ Microsoft Edge neural voices in many languages (Indian English, US, UK, Hindi and more)
 - **Highlights the word right where you're reading:** a see-through yellow marker follows each spoken word inside the app you selected from (Word, Notepad, Edge, Chrome, Brave, the Claude app and most others). It's click-through and never changes your text. Turn it off on the Options tab
-- **Reading window that stays out of the way:** by default a slim control bar at the bottom of the screen (pause, stop, speed, pin) that doesn't steal focus or cover the text you selected. Switch **Window style** to *full* on the Options tab to see the text with the current word and sentence highlighted
+- **Glass look (inspired by Apple's Liquid Glass):** the reading bar is a frosted-glass pill that blurs what's behind it, with Windows 11 icons. The settings window uses the Windows 11 theme in light or dark (following Windows) with a Mica title bar
+- **▶ Start reading button:** with nothing playing, ▶ on the reading bar reads the text you've selected in any app. Pin the bar to keep it on screen (or use **Show reading bar** in the tray menu or on the Control tab)
+- **Reading window that stays out of the way:** by default a slim control bar at the bottom of the screen (play, stop, speed, pin) that doesn't steal focus or cover the text you selected. Switch **Window style** to *full* on the Options tab to see the text with the current word and sentence highlighted
 - **Live speed, 0.5× to 2×:** change speed while it's reading, using the − / + buttons or the number on the reading bar (or the mouse wheel), the Faster / Slower hotkeys, or the speed buttons on the Voice tab. It carries on from the current word, with a short pause while the new audio is fetched. 2× is the online voices' limit
 - **Pin to keep on top:** the pin on the reading bar keeps it open after reading ends, and the pin at the bottom of the settings window keeps that window above other windows
 - **Reads like a chat assistant:** Markdown cleanup, plus code blocks announced, skipped or read

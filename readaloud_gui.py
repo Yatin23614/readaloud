@@ -38,6 +38,14 @@ ACTION_LABELS = {
 }
 
 
+import glass  # noqa: E402
+
+# colours for the plain-Tk widgets (text box, lists, tooltips) in each theme
+DARK = {"field": "#1f1f23", "fg": "#f5f5f7", "border": "#3a3a40", "accent": "#57c8ff",
+        "hint": "#a1a1aa", "ok": "#4ade80", "bad": "#f87171", "select": "#264f78", "pin_off": "#8a8a90"}
+LIGHT = {"field": "#ffffff", "fg": "#1c1c1e", "border": "#c8c8cc", "accent": "#0067c0",
+         "hint": "#666666", "ok": "#1a7f37", "bad": "#b42318", "select": "#cce4f7", "pin_off": "#8a8a8a"}
+
 PLACEHOLDER = "Type or paste text here, then press Read (Ctrl+Enter)."
 STICKY_MESSAGES = {"Unsaved changes"}
 
@@ -113,14 +121,24 @@ class SettingsApp:
         root.geometry(geo if re.fullmatch(r"\d+x\d+[+-]-?\d+[+-]-?\d+", geo) else "780x660")
         root.minsize(680, 580)
         style = ttk.Style()
-        try:
-            style.theme_use("vista")
-        except tk.TclError:
-            pass
+        self.dark = glass.system_dark()
+        self.pal = DARK if self.dark else LIGHT
+        try:  # Windows 11 "Sun Valley" theme, following the system light/dark setting
+            import sv_ttk
+
+            sv_ttk.set_theme("dark" if self.dark else "light")
+        except Exception:
+            try:
+                style.theme_use("vista")
+            except tk.TclError:
+                pass
+            self.pal = LIGHT
+            self.dark = False
+        glass.mica(root, self.dark)  # Mica title bar on Windows 11
         style.configure(".", font=("Segoe UI", 10))
-        style.configure("TLabelframe.Label", font=("Segoe UI", 10, "bold"))
-        style.configure("TNotebook.Tab", padding=(14, 5))
-        style.configure("Hint.TLabel", foreground="#666666")
+        style.configure("TLabelframe.Label", font=("Segoe UI Semibold", 10))
+        style.configure("TNotebook.Tab", padding=(16, 6))
+        style.configure("Hint.TLabel", foreground=self.pal["hint"])
         self.on_top = bool(self.cfg.get("settings_on_top", False))
         self._msg_job = None
 
@@ -162,7 +180,8 @@ class SettingsApp:
             w.bind("<Button-1>", lambda e: self.toggle_on_top())
             Tooltip(w, "Keep this window above other windows")
         ttk.Label(bar, textvariable=self.msg_var, style="Hint.TLabel").pack(side="left")
-        self.save_btn = ttk.Button(bar, text="Save & apply", command=self.save, default="active")
+        self.save_btn = ttk.Button(bar, text="Save & apply", command=self.save, default="active",
+                                   style="Accent.TButton" if self._has_style("Accent.TButton") else "TButton")
         self.save_btn.pack(side="right")
         Tooltip(self.save_btn, "Ctrl+S")
         self.revert_btn = ttk.Button(bar, text="Revert", command=self.revert)
@@ -224,7 +243,9 @@ class SettingsApp:
         wrap.pack(fill="both", expand=True)
         self.text = tk.Text(wrap, height=10, wrap="word", font=("Segoe UI", 11), undo=True,
                             relief="flat", padx=10, pady=8, highlightthickness=1,
-                            highlightbackground="#c8c8c8", highlightcolor="#0a64c8")
+                            highlightbackground=self.pal["border"], highlightcolor=self.pal["accent"],
+                            bg=self.pal["field"], fg=self.pal["fg"], insertbackground=self.pal["fg"],
+                            selectbackground=self.pal["select"], selectforeground=self.pal["fg"])
         sb = ttk.Scrollbar(wrap, command=self.text.yview)
         self.text.configure(yscrollcommand=sb.set)
         self.text.pack(side="left", fill="both", expand=True)
@@ -253,6 +274,16 @@ class SettingsApp:
             Tooltip(b, tip)
         clear = ttk.Button(row, text="Clear", command=self._clear_text)
         clear.pack(side="right")
+
+        sel = ttk.LabelFrame(f, text="Read selected text in any app", padding=10)
+        sel.pack(fill="x", pady=(10, 0))
+        ttk.Label(sel, style="Hint.TLabel", wraplength=470, justify="left",
+                  text="Pin the reading bar on screen, then select text anywhere and press its ▶ "
+                       "button (or your Read selected text hotkey).").pack(side="left")
+        bar_btn = ttk.Button(sel, text="Show reading bar", command=self.show_bar)
+        bar_btn.pack(side="right")
+        Tooltip(bar_btn, lambda: "Hotkey: " + pretty_combo(self.hotkey_vars["read_selection"].get())
+                if self.hotkey_vars["read_selection"].get() else "")
 
     def _build_voice(self, nb: ttk.Notebook) -> None:
         f = ttk.Frame(nb, padding=12)
@@ -286,7 +317,8 @@ class SettingsApp:
 
         lw = ttk.Frame(lf)
         lw.pack(fill="both", expand=True, pady=6)
-        self.voice_list = tk.Listbox(lw, height=12, exportselection=False, font=("Segoe UI", 10))
+        self.voice_list = tk.Listbox(lw, height=12, exportselection=False, font=("Segoe UI", 10),
+                                     **self._list_style())
         vsb = ttk.Scrollbar(lw, command=self.voice_list.yview)
         self.voice_list.configure(yscrollcommand=vsb.set)
         self.voice_list.pack(side="left", fill="both", expand=True)
@@ -303,7 +335,8 @@ class SettingsApp:
         # favorites
         ff = ttk.LabelFrame(f, text="Favorites (Ctrl+Alt+V cycles these)", padding=8)
         ff.grid(row=1, column=1, sticky="nsew", pady=8)
-        self.fav_list = tk.Listbox(ff, height=12, exportselection=False, font=("Segoe UI", 10))
+        self.fav_list = tk.Listbox(ff, height=12, exportselection=False, font=("Segoe UI", 10),
+                                   **self._list_style())
         self.fav_list.pack(fill="both", expand=True)
         self.fav_list.bind("<Double-Button-1>", lambda e: self.use_voice(self._fav_selected()))
         fb = ttk.Frame(ff)
@@ -328,7 +361,9 @@ class SettingsApp:
                            command=lambda p=pct: self.rate_var.set(p))
             b.pack(side="left", padx=(0, 3))
             self.speed_buttons[pct] = b
-        ttk.Label(presets, text="changes the speed live while reading", style="Hint.TLabel").pack(side="left", padx=6)
+        ttk.Label(presets, text="live", style="Hint.TLabel").pack(side="left", padx=6)
+        for b in self.speed_buttons.values():
+            Tooltip(b, "Changes the speed right away, even in the middle of reading")
         self._slider(sf, 2, "Pitch", self.pitch_var, -50, 50, " Hz", 0)
         self._slider(sf, 3, "Volume", self.volume_var, 0, 100, "%", 100)
         ttk.Label(sf, text="Preview text").grid(row=4, column=0, sticky="w", pady=(6, 0))
@@ -393,7 +428,7 @@ class SettingsApp:
         ttk.Label(rd, text="Code blocks").grid(row=1, column=0, sticky="w", pady=2)
         ttk.Combobox(rd, textvariable=self.code_var, state="readonly", width=34,
                      values=["announce", "skip", "read"]).grid(row=1, column=1, sticky="w", padx=6)
-        ttk.Label(rd, foreground="#666",
+        ttk.Label(rd, style="Hint.TLabel",
                   text="announce = say “Code block in Python, 12 lines”;  skip = silent;  read = read the code"
                   ).grid(row=2, column=0, columnspan=2, sticky="w")
         ttk.Checkbutton(rd, text="Highlight each word inside the app I'm reading from (Word, Notepad, "
@@ -421,7 +456,7 @@ class SettingsApp:
         ttk.Button(b, text="Refresh voice list", command=lambda: threading.Thread(
             target=self._load_voices, kwargs={"refresh": True}, daemon=True).start()).pack(side="left")
         ttk.Label(
-            f, foreground="#666", wraplength=640, justify="left",
+            f, style="Hint.TLabel", wraplength=640, justify="left",
             text="Privacy: the text you read is sent to Microsoft's online speech service to make the audio.",
         ).pack(anchor="w", pady=(16, 0))
 
@@ -453,6 +488,20 @@ class SettingsApp:
         # wait until the slider stops moving, so we don't restart the audio for every step
         self._rate_job = self.root.after(350, lambda: self.command("set_rate", quiet=True, rate=f"{pct:+d}%"))
 
+    @staticmethod
+    def _has_style(name: str) -> bool:
+        try:
+            return bool(ttk.Style().layout(name))
+        except tk.TclError:
+            return False
+
+    def _list_style(self) -> dict:
+        p = self.pal
+        return {"bg": p["field"], "fg": p["fg"], "selectbackground": p["select"],
+                "selectforeground": p["fg"], "highlightthickness": 1, "relief": "flat", "bd": 0,
+                "highlightbackground": p["border"], "highlightcolor": p["accent"],
+                "activestyle": "none"}
+
     def _update_buttons(self) -> None:
         state = ["!disabled"] if self.dirty else ["disabled"]
         for b in (getattr(self, "save_btn", None), getattr(self, "revert_btn", None)):
@@ -472,9 +521,9 @@ class SettingsApp:
     # ------------------------------------------------------------ stay on top (pin)
     def _apply_on_top(self) -> None:
         self.root.attributes("-topmost", self.on_top)
-        ra.draw_pin(self.pin, self.on_top, "#0a64c8" if self.on_top else "#8a8a8a")
+        ra.draw_pin(self.pin, self.on_top, self.pal["accent"] if self.on_top else self.pal["pin_off"])
         self.pin_label.configure(text="On top" if self.on_top else "Pin on top",
-                                 foreground="#0a64c8" if self.on_top else "#666666")
+                                 foreground=self.pal["accent"] if self.on_top else self.pal["hint"])
 
     def toggle_on_top(self) -> None:
         self.on_top = not self.on_top
@@ -707,6 +756,10 @@ class SettingsApp:
             return
         self.speak(self.text.get("1.0", "end"))
 
+    def show_bar(self) -> None:
+        if self.command("show_bar") is not None:
+            self.msg_var.set("Reading bar pinned. Select text in any app and press its ▶")
+
     def read_clipboard(self) -> None:
         try:
             self.speak(self.root.clipboard_get())
@@ -753,10 +806,10 @@ class SettingsApp:
         self.running = running
         if running:
             self.status_var.set(f"● Running  ·  {state}")
-            self.status_label.configure(foreground="#1a7f37")
+            self.status_label.configure(foreground=self.pal["ok"])
         else:
             self.status_var.set("○ Not running")
-            self.status_label.configure(foreground="#b42318")
+            self.status_label.configure(foreground=self.pal["bad"])
 
     # ------------------------------------------------------------ hotkey recording
     def record(self, name: str) -> None:

@@ -33,6 +33,8 @@ import keyboard  # noqa: E402
 import pygame  # noqa: E402
 import pyperclip  # noqa: E402
 
+import glass  # noqa: E402
+
 __version__ = "1.0.0"
 
 FROZEN = bool(getattr(sys, "frozen", False))  # running as the packaged ReadAloud.exe
@@ -573,56 +575,61 @@ def draw_pin(canvas, pinned: bool, color: str, size: int = 22) -> None:
 class Overlay:
     """Floating, non-activating window that shows the text and highlights speech."""
 
-    BG, HEAD, FG, DIM = "#1f2430", "#151922", "#e6edf3", "#7d8590"
+    # glass bar on top (functional layer); the full window's text area stays solid (content layer)
+    BG, HEAD, FG, DIM, ACCENT = "#1c1c22", "#16161c", "#f5f5f7", "#a1a1aa", "#ffd60a"
 
-    def __init__(self, root, reader: Reader) -> None:
+    def __init__(self, root, reader: Reader, on_read=None) -> None:
         import tkinter as tk
 
         self.tk = tk
         self.root = root
         self.reader = reader
+        self.on_read = on_read  # reads the current selection (the ▶ button when idle)
+        self.want_show = False  # set from other threads (tray menu); handled in _tick
         self.shown_sid = -1
         self.visible = False
         self.idle_since: float | None = None
         self.last_marks = None
         self.user_pos: tuple[int, int] | None = None
         self.pinned = bool(load_config().get("overlay_pinned", False))
-        self.pin_hover = False
 
         self.win = tk.Toplevel(root)
         self.win.withdraw()
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
+        # Liquid-Glass-style bar: real blur of what's behind it, tinted dark so the white
+        # controls stay readable. Falls back to a solid bar where Windows can't do acrylic.
+        if glass.acrylic(self.win, "#16161c", 0x99):
+            self.HEAD = glass.GLASS_KEY
+            glass.round_corners(self.win)
+            glass.border(self.win, "#5c5c66")  # thin light rim, like the edge of glass
         self.win.configure(bg=self.HEAD)
+        self.icons = glass.has_icon_font(root)
+        self.ifont = glass.icon_font(root, 12)
 
         head = tk.Frame(self.win, bg=self.HEAD)
         head.pack(fill="x")
-        self.title = tk.Label(head, text="ReadAloud", bg=self.HEAD, fg=self.DIM, font=("Segoe UI", 9))
-        self.title.pack(side="left", padx=10, pady=4)
-        for sym, fn, tip in (("✕", self.close, "Stop and close"),
-                             ("■", reader.stop, "Stop"),
-                             ("⏯", reader.pause_resume, "Pause / resume")):
-            b = tk.Label(head, text=sym, bg=self.HEAD, fg=self.FG, font=("Segoe UI Symbol", 11), padx=8, cursor="hand2")
-            b.pack(side="right")
-            b.bind("<Button-1>", lambda e, f=fn: f())
-            b.bind("<Enter>", lambda e, w=b: w.configure(fg="#ffd54f"))
-            b.bind("<Leave>", lambda e, w=b: w.configure(fg=self.FG))
-        # pin: keep the window open and on top after reading ends
-        self.pin = tk.Canvas(head, width=22, height=22, bg=self.HEAD, highlightthickness=0, cursor="hand2")
-        self.pin.pack(side="right", padx=(0, 4))
-        self.pin.bind("<Button-1>", lambda e: self.toggle_pin())
-        self.pin.bind("<Enter>", lambda e: self._pin_hover(True))
-        self.pin.bind("<Leave>", lambda e: self._pin_hover(False))
-        self._draw_pin()
+        self.head = head
+        self.title = tk.Label(head, text="ReadAloud", bg=self.HEAD, fg=self.DIM, font=("Segoe UI Semibold", 10))
+        self.title.pack(side="left", padx=(16, 10), pady=9)
+        self._head_button(head, "close", self.close, padx=(2, 12))
+        self._head_button(head, "stop", reader.stop)
+        self.play = self._head_button(head, "play", self._play_pressed)
+        self._divider(head)
+        # pin: keep the bar open and on top after reading ends
+        self.pin = self._head_button(head, "pin", self.toggle_pin)
+        self._divider(head)
         # live speed: − 1.5× +   (click the number for a list; mouse wheel also works)
-        plus = self._head_button(head, "+", lambda: self.step_speed(+1))
-        self.speed = tk.Label(head, text="1×", bg=self.HEAD, fg="#ffd54f", width=5,
-                              font=("Segoe UI", 10, "bold"), cursor="hand2")
+        plus = self._head_button(head, "plus", lambda: self.step_speed(+1))
+        self.speed = tk.Label(head, text="1×", bg=self.HEAD, fg=self.ACCENT, width=5,
+                              font=("Segoe UI Semibold", 11), cursor="hand2")
         self.speed.pack(side="right")
         self.speed.bind("<Button-1>", self._speed_menu)
-        minus = self._head_button(head, "−", lambda: self.step_speed(-1))
+        minus = self._head_button(head, "minus", lambda: self.step_speed(-1))
         for w in (minus, self.speed, plus):
             w.bind("<MouseWheel>", lambda e: self.step_speed(1 if e.delta > 0 else -1))
+        self._draw_pin()
+        self._play_state = None
         self.compact = True
         for w in (head, self.title):
             w.bind("<ButtonPress-1>", self._drag_start)
@@ -643,6 +650,8 @@ class Overlay:
         self.shown_doc: Doc | None = None
         self._style(DEFAULT_CONFIG)
         self.root.after(40, self._tick)
+        if self.pinned:  # pinned last time: be there from the start, ready to read
+            self.root.after(600, self.show_bar)
 
     # ------------------------------------------------ window behaviour
     def _no_activate(self) -> None:
@@ -665,14 +674,51 @@ class Overlay:
         self.win.geometry(f"+{x}+{y}")
         self.user_pos = (x, y)
 
-    def _head_button(self, head, sym: str, fn):
-        b = self.tk.Label(head, text=sym, bg=self.HEAD, fg=self.FG, font=("Segoe UI", 12, "bold"),
-                          padx=6, cursor="hand2")
-        b.pack(side="right")
+    FALLBACK = {"play": "▶", "pause": "⏸", "stop": "■", "close": "✕", "pin": "⚲",
+                "pinned": "⚲", "minus": "−", "plus": "+"}
+
+    def _glyph(self, name: str) -> str:
+        return glass.ICON[name] if self.icons else self.FALLBACK[name]
+
+    def _head_button(self, head, name: str, fn, padx=(2, 2)):
+        b = self.tk.Label(head, text=self._glyph(name), bg=self.HEAD, fg=self.FG,
+                          font=self.ifont if self.icons else ("Segoe UI Symbol", 12),
+                          padx=9, cursor="hand2")
+        b.pack(side="right", padx=padx)
         b.bind("<Button-1>", lambda e: fn())
-        b.bind("<Enter>", lambda e: b.configure(fg="#ffd54f"))
-        b.bind("<Leave>", lambda e: b.configure(fg=self.FG))
+        b.bind("<Enter>", lambda e: b.configure(fg=self.ACCENT))
+        b.bind("<Leave>", lambda e: b.configure(fg=self._rest_color(b)))
         return b
+
+    def _rest_color(self, b) -> str:
+        return self.ACCENT if (b is getattr(self, "pin", None) and self.pinned) else self.FG
+
+    def _divider(self, head) -> None:
+        self.tk.Frame(head, bg="#3a3a44", width=1, height=20).pack(side="right", padx=6)
+
+    def _play_pressed(self) -> None:
+        """▶ with nothing playing reads the selected text; otherwise pause / resume."""
+        if self.reader.state() == "idle" and self.on_read:
+            # the bar never takes focus, so the app with the selection is still active
+            threading.Thread(target=self.on_read, daemon=True).start()
+        else:
+            self.reader.pause_resume()
+
+    def show_bar(self) -> None:
+        """Show the bar while idle (pinned), ready to read a selection with ▶."""
+        self.title.configure(text=self._title_text())
+        if not self.visible:
+            self._place()
+            self.win.deiconify()
+            self.win.attributes("-topmost", True)
+            self._no_activate()
+            self.visible = True
+
+    def _sync_play(self) -> None:
+        state = "pause" if self.reader.state() == "speaking" else "play"
+        if state != self._play_state:
+            self._play_state = state
+            self.play.configure(text=self._glyph(state))
 
     # ------------------------------------------------ live speed
     def _rate_pct(self) -> int:
@@ -707,14 +753,12 @@ class Overlay:
             m.grab_release()
 
     def _draw_pin(self) -> None:
-        color = "#ffd54f" if self.pinned or self.pin_hover else self.DIM
-        draw_pin(self.pin, self.pinned, color)
-
-    def _pin_hover(self, on: bool) -> None:
-        self.pin_hover = on
-        self._draw_pin()
+        self.pin.configure(text=self._glyph("pinned" if self.pinned else "pin"),
+                           fg=self.ACCENT if self.pinned else self.FG)
 
     def _title_text(self) -> str:
+        if self.reader.doc is None:  # nothing read yet: say how to start
+            return "ReadAloud  ·  select text, then press ▶"
         voice = (self.reader.doc_cfg or {}).get("voice", "")
         if voice and self.compact:
             voice = friendly(voice)
@@ -744,8 +788,8 @@ class Overlay:
         sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
         if self.compact:  # just the control bar, low on the screen, clear of the text you selected
             self.win.update_idletasks()
-            w = max(460, self.title.winfo_reqwidth() + 300)
-            h = self.title.master.winfo_reqheight()
+            w = max(420, self.head.winfo_reqwidth() + 16)
+            h = self.head.winfo_reqheight()
             x, y = self.user_pos or ((sw - w) // 2, sh - h - 70)
         else:
             w = min(int(sw * 0.6), 980)
@@ -801,6 +845,13 @@ class Overlay:
 
     def _tick(self) -> None:
         try:
+            if self.want_show:
+                self.want_show = False
+                if not self.pinned:
+                    self.toggle_pin()
+                self.show_bar()
+            if self.visible:
+                self._sync_play()
             self._update()
         except Exception:
             log.exception("overlay update failed")
@@ -820,6 +871,8 @@ class Overlay:
                 self._show(doc, cfg)
             else:
                 self.hide()
+        if doc is None and self.visible and not self.pinned:
+            self.hide()  # idle bar shown via the pin, then unpinned
         if not self.visible or doc is None:
             return
 
@@ -891,6 +944,12 @@ class App:
     def __init__(self) -> None:
         self.reader = Reader()
         self.highlighter = None  # SourceHighlighter, set in main() once Tk exists
+        self.overlay = None  # the reading bar, set in main()
+
+    def show_bar(self) -> None:
+        """Pin the reading bar on screen so its ▶ can read a selection (tray menu)."""
+        if self.overlay is not None:
+            self.overlay.want_show = True  # picked up on the Tk thread
 
     def announce(self, text: str) -> None:
         cfg = load_config()
@@ -975,6 +1034,7 @@ def start_tray(app: App) -> None:
     _tray = SysTray(
         "ReadAloud", HERE / "assets" / "readaloud.ico",
         [("Settings…", background(app.open_settings)),
+         ("Show reading bar", background(app.show_bar)),
          ("Read clipboard", background(app.read_clipboard)),
          ("Pause / resume", background(app.reader.pause_resume)),
          ("Stop reading", background(app.reader.stop)),
@@ -1052,6 +1112,8 @@ def handle_command(app: App, msg: dict) -> dict:
         app.reader.stop()
     elif cmd == "pause_resume":
         app.reader.pause_resume()
+    elif cmd == "show_bar":  # settings window: put the reading bar (with ▶) on screen
+        app.show_bar()
     elif cmd == "set_rate":  # live speed change from the settings window
         rate = speed_to_rate(1 + parse_rate(str(msg.get("rate", ""))) / 100)
         return {"ok": True, "live": app.reader.set_rate(rate), "state": app.reader.state()}
@@ -1137,7 +1199,7 @@ def main() -> None:
     root = tk.Tk()
     root.withdraw()
     app = App()
-    Overlay(root, app.reader)
+    app.overlay = Overlay(root, app.reader, on_read=app.read_selection)
     try:
         from highlight import SourceHighlighter
 
