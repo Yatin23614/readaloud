@@ -38,6 +38,49 @@ ACTION_LABELS = {
 }
 
 
+PLACEHOLDER = "Type or paste text here, then press Read (Ctrl+Enter)."
+STICKY_MESSAGES = {"Unsaved changes"}
+
+
+class Tooltip:
+    """Small hover hint. `text` may be a callable so it can show live values (e.g. hotkeys)."""
+
+    def __init__(self, widget, text) -> None:
+        self.widget, self.text, self.tip, self.job = widget, text, None, None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _=None) -> None:
+        self.job = self.widget.after(450, self._show)
+
+    def _show(self) -> None:
+        self.job = None
+        text = self.text() if callable(self.text) else self.text
+        if not text:
+            return
+        x = self.widget.winfo_rootx() + 8
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.tip = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.attributes("-topmost", True)
+        tw.geometry(f"+{x}+{y}")
+        tk.Label(tw, text=text, bg="#1f2430", fg="#e6edf3", font=("Segoe UI", 9),
+                 padx=8, pady=4, justify="left").pack()
+
+    def _hide(self, _=None) -> None:
+        if self.job:
+            self.widget.after_cancel(self.job)
+            self.job = None
+        if self.tip:
+            self.tip.destroy()
+            self.tip = None
+
+
+def pretty_combo(combo: str) -> str:
+    return "+".join(p.strip().capitalize() for p in combo.split("+")) if combo else ""
+
+
 def has_modifier(combo: str) -> bool:
     parts = [p.strip() for p in combo.split("+")]
     if len(parts) == 1 and re.fullmatch(r"f\d{1,2}", parts[0]):
@@ -66,12 +109,20 @@ class SettingsApp:
         self.record_buttons: dict[str, ttk.Button] = {}
 
         root.title(f"ReadAloud Settings  ·  v{ra.__version__}")
-        root.geometry("760x640")
-        root.minsize(660, 560)
+        geo = self.cfg.get("settings_geometry") or ""
+        root.geometry(geo if re.fullmatch(r"\d+x\d+[+-]-?\d+[+-]-?\d+", geo) else "780x660")
+        root.minsize(680, 580)
+        style = ttk.Style()
         try:
-            ttk.Style().theme_use("vista")
+            style.theme_use("vista")
         except tk.TclError:
             pass
+        style.configure(".", font=("Segoe UI", 10))
+        style.configure("TLabelframe.Label", font=("Segoe UI", 10, "bold"))
+        style.configure("TNotebook.Tab", padding=(14, 5))
+        style.configure("Hint.TLabel", foreground="#666666")
+        self.on_top = bool(self.cfg.get("settings_on_top", False))
+        self._msg_job = None
 
         self.status_var = tk.StringVar(value="Checking…")
         self.msg_var = tk.StringVar()
@@ -87,27 +138,49 @@ class SettingsApp:
         self.markdown_var = tk.BooleanVar()
         self.code_var = tk.StringVar()
         self.overlay_var = tk.BooleanVar()
+        self.style_var = tk.StringVar()
+        self.inapp_var = tk.BooleanVar()
+        self._rate_job = None
         self.highlight_var = tk.StringVar()
         self.font_var = tk.IntVar()
 
         nb = ttk.Notebook(root)
-        nb.pack(fill="both", expand=True, padx=10, pady=(10, 0))
         self._build_control(nb)
         self._build_voice(nb)
         self._build_hotkeys(nb)
         self._build_options(nb)
 
         bar = ttk.Frame(root, padding=(10, 8))
-        bar.pack(fill="x")
-        ttk.Label(bar, textvariable=self.msg_var, foreground="#555").pack(side="left")
-        ttk.Button(bar, text="Save & apply", command=self.save).pack(side="right")
-        ttk.Button(bar, text="Revert", command=self.revert).pack(side="right", padx=6)
+        bar.pack(side="bottom", fill="x")  # packed before the tabs so it's never squeezed off-screen
+        nb.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+        bg = style.lookup("TFrame", "background") or root.cget("bg")
+        self.pin = tk.Canvas(bar, width=22, height=22, bg=bg, highlightthickness=0, cursor="hand2")
+        self.pin.pack(side="left")
+        self.pin_label = ttk.Label(bar, cursor="hand2")
+        self.pin_label.pack(side="left", padx=(2, 12))
+        for w in (self.pin, self.pin_label):
+            w.bind("<Button-1>", lambda e: self.toggle_on_top())
+            Tooltip(w, "Keep this window above other windows")
+        ttk.Label(bar, textvariable=self.msg_var, style="Hint.TLabel").pack(side="left")
+        self.save_btn = ttk.Button(bar, text="Save & apply", command=self.save, default="active")
+        self.save_btn.pack(side="right")
+        Tooltip(self.save_btn, "Ctrl+S")
+        self.revert_btn = ttk.Button(bar, text="Revert", command=self.revert)
+        self.revert_btn.pack(side="right", padx=6)
+        self._apply_on_top()
+        self.msg_var.trace_add("write", self._msg_changed)
+
+        root.bind_all("<Control-s>", lambda e: self.save())
+        root.bind_all("<Control-Return>", lambda e: (self.read_text(), "break")[1])
+        root.bind("<Escape>", lambda e: self.command("stop", quiet=True))
 
         for var in (self.voice_var, self.rate_var, self.pitch_var, self.volume_var, self.step_var,
                     self.restore_var, self.announce_var, self.startup_var, self.markdown_var,
-                    self.code_var, self.overlay_var, self.highlight_var, self.font_var,
+                    self.code_var, self.overlay_var, self.style_var, self.inapp_var,
+                    self.highlight_var, self.font_var,
                     *self.hotkey_vars.values()):
             var.trace_add("write", self._changed)
+        self.rate_var.trace_add("write", self._rate_live)
 
         self._fill_from_config()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -149,19 +222,37 @@ class SettingsApp:
         box.pack(fill="both", expand=True, pady=(10, 0))
         wrap = ttk.Frame(box)
         wrap.pack(fill="both", expand=True)
-        self.text = tk.Text(wrap, height=10, wrap="word", font=("Segoe UI", 10), undo=True)
+        self.text = tk.Text(wrap, height=10, wrap="word", font=("Segoe UI", 11), undo=True,
+                            relief="flat", padx=10, pady=8, highlightthickness=1,
+                            highlightbackground="#c8c8c8", highlightcolor="#0a64c8")
         sb = ttk.Scrollbar(wrap, command=self.text.yview)
         self.text.configure(yscrollcommand=sb.set)
         self.text.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
-        self.text.insert("1.0", "Type or paste text here, then press Read.")
+        self.text.tag_configure("placeholder", foreground="#8a8a8a")
+        self._show_placeholder()
+        self.text.bind("<FocusIn>", self._clear_placeholder)
+        self.text.bind("<FocusOut>", lambda e: self._show_placeholder())
+        # widget-level so the Text class binding doesn't also insert a newline
+        self.text.bind("<Control-Return>", lambda e: (self.read_text(), "break")[1])
 
         row = ttk.Frame(box)
         row.pack(fill="x", pady=(8, 0))
-        ttk.Button(row, text="▶  Read", command=self.read_text).pack(side="left")
-        ttk.Button(row, text="Read clipboard", command=self.read_clipboard).pack(side="left", padx=6)
-        ttk.Button(row, text="⏯  Pause / resume", command=lambda: self.command("pause_resume")).pack(side="left")
-        ttk.Button(row, text="■  Stop", command=lambda: self.command("stop")).pack(side="left", padx=6)
+        hk = lambda name: (lambda: pretty_combo(self.hotkey_vars[name].get()) and
+                           f"Hotkey anywhere: {pretty_combo(self.hotkey_vars[name].get())}")
+        for text, cmd, tip in (
+            ("▶  Read", self.read_text, lambda: "Ctrl+Enter"),
+            ("Read clipboard", self.read_clipboard, hk("read_clipboard")),
+            ("⏯  Pause / resume", lambda: self.command("pause_resume"), hk("pause_resume")),
+            ("■  Stop", lambda: self.command("stop"), lambda: "Esc (in this window)" + (
+                f"\nHotkey anywhere: {pretty_combo(self.hotkey_vars['stop'].get())}"
+                if self.hotkey_vars["stop"].get() else "")),
+        ):
+            b = ttk.Button(row, text=text, command=cmd)
+            b.pack(side="left", padx=(0, 6))
+            Tooltip(b, tip)
+        clear = ttk.Button(row, text="Clear", command=self._clear_text)
+        clear.pack(side="right")
 
     def _build_voice(self, nb: ttk.Notebook) -> None:
         f = ttk.Frame(nb, padding=12)
@@ -187,7 +278,10 @@ class SettingsApp:
         self.locale_box.bind("<<ComboboxSelected>>", lambda e: self._filter_voices())
         ttk.Label(flt, text="Search").pack(side="left", padx=(6, 2))
         self.search_var = tk.StringVar()
-        ttk.Entry(flt, textvariable=self.search_var, width=12).pack(side="left", fill="x", expand=True)
+        search = ttk.Entry(flt, textvariable=self.search_var, width=12)
+        search.pack(side="left", fill="x", expand=True)
+        search.bind("<Return>", lambda e: self._use_first_match())
+        Tooltip(search, "Type part of a name, e.g. \"Neerja\". Enter uses the first match.")
         self.search_var.trace_add("write", lambda *a: self._filter_voices())
 
         lw = ttk.Frame(lf)
@@ -224,14 +318,24 @@ class SettingsApp:
         # sound
         sf = ttk.LabelFrame(f, text="Sound", padding=8)
         sf.grid(row=2, column=0, columnspan=2, sticky="ew")
-        self._slider(sf, 0, "Speed", self.rate_var, -50, 100, "%", 0)
-        self._slider(sf, 1, "Pitch", self.pitch_var, -50, 50, " Hz", 0)
-        self._slider(sf, 2, "Volume", self.volume_var, 0, 100, "%", 100)
-        ttk.Label(sf, text="Preview text").grid(row=3, column=0, sticky="w", pady=(6, 0))
-        ttk.Entry(sf, textvariable=self.preview_var).grid(row=3, column=1, sticky="ew", padx=6, pady=(6, 0))
-        ttk.Button(sf, text="Preview", command=lambda: self.preview(self.voice_var.get())).grid(row=3, column=2, columnspan=2, pady=(6, 0))
+        self._slider(sf, 0, "Speed", self.rate_var, -50, 100, "", 0, fmt=ra.speed_text)
+        presets = ttk.Frame(sf)
+        presets.grid(row=1, column=1, columnspan=3, sticky="w", padx=6, pady=(0, 4))
+        self.speed_buttons = {}
+        for s in ra.SPEEDS:
+            pct = round((s - 1) * 100)
+            b = ttk.Button(presets, text=ra.speed_text(pct), width=6,
+                           command=lambda p=pct: self.rate_var.set(p))
+            b.pack(side="left", padx=(0, 3))
+            self.speed_buttons[pct] = b
+        ttk.Label(presets, text="changes the speed live while reading", style="Hint.TLabel").pack(side="left", padx=6)
+        self._slider(sf, 2, "Pitch", self.pitch_var, -50, 50, " Hz", 0)
+        self._slider(sf, 3, "Volume", self.volume_var, 0, 100, "%", 100)
+        ttk.Label(sf, text="Preview text").grid(row=4, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(sf, textvariable=self.preview_var).grid(row=4, column=1, sticky="ew", padx=6, pady=(6, 0))
+        ttk.Button(sf, text="Preview", command=lambda: self.preview(self.voice_var.get())).grid(row=4, column=2, columnspan=2, pady=(6, 0))
 
-    def _slider(self, parent, row, label, var, lo, hi, unit, default) -> None:
+    def _slider(self, parent, row, label, var, lo, hi, unit, default, fmt=None) -> None:
         parent.columnconfigure(1, weight=1)
         ttk.Label(parent, text=label, width=8).grid(row=row, column=0, sticky="w")
         scale = ttk.Scale(parent, from_=lo, to=hi, orient="horizontal",
@@ -242,7 +346,7 @@ class SettingsApp:
 
         def sync(*_):
             v = var.get()
-            value.config(text=(f"{v:+d}" if lo < 0 else f"{v}") + unit)
+            value.config(text=fmt(v) if fmt else (f"{v:+d}" if lo < 0 else f"{v}") + unit)
             if abs(scale.get() - v) >= 1:
                 scale.set(v)
 
@@ -292,13 +396,22 @@ class SettingsApp:
         ttk.Label(rd, foreground="#666",
                   text="announce = say “Code block in Python, 12 lines”;  skip = silent;  read = read the code"
                   ).grid(row=2, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(rd, text="Show the reading window with highlighting",
+        ttk.Checkbutton(rd, text="Highlight each word inside the app I'm reading from (Word, Notepad, "
+                                 "Edge, Chrome and most apps)",
+                        variable=self.inapp_var).grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 2))
+        ttk.Checkbutton(rd, text="Show the reading window while reading",
                         variable=self.overlay_var).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 2))
-        ttk.Label(rd, text="Highlight").grid(row=4, column=0, sticky="w", pady=2)
+        ttk.Label(rd, text="Window style").grid(row=4, column=0, sticky="w", pady=2)
+        ttk.Combobox(rd, textvariable=self.style_var, state="readonly", width=34,
+                     values=["compact", "full"]).grid(row=4, column=1, sticky="w", padx=6)
+        ttk.Label(rd, style="Hint.TLabel",
+                  text="compact = small control bar (pause, stop, speed, pin) at the bottom, no text;  "
+                       "full = shows the text with highlighting").grid(row=5, column=0, columnspan=2, sticky="w")
+        ttk.Label(rd, text="Highlight (full)").grid(row=6, column=0, sticky="w", pady=2)
         ttk.Combobox(rd, textvariable=self.highlight_var, state="readonly", width=34,
-                     values=["both", "word", "sentence", "none"]).grid(row=4, column=1, sticky="w", padx=6)
-        ttk.Label(rd, text="Window font size").grid(row=5, column=0, sticky="w", pady=2)
-        ttk.Spinbox(rd, from_=9, to=28, width=5, textvariable=self.font_var).grid(row=5, column=1, sticky="w", padx=6)
+                     values=["both", "word", "sentence", "none"]).grid(row=6, column=1, sticky="w", padx=6)
+        ttk.Label(rd, text="Window font size").grid(row=7, column=0, sticky="w", pady=2)
+        ttk.Spinbox(rd, from_=9, to=28, width=5, textvariable=self.font_var).grid(row=7, column=1, sticky="w", padx=6)
 
         ttk.Separator(f).pack(fill="x", pady=10)
         b = ttk.Frame(f)
@@ -323,6 +436,75 @@ class SettingsApp:
         if not self._loading:
             self.dirty = True
             self.msg_var.set("Unsaved changes")
+            self._update_buttons()
+
+    def _rate_live(self, *_) -> None:
+        """Speed changed here: mark the matching preset, and apply it to what's being read now."""
+        try:
+            pct = int(self.rate_var.get())
+        except (tk.TclError, ValueError):
+            return
+        for p, b in getattr(self, "speed_buttons", {}).items():
+            b.state(["pressed"] if p == pct else ["!pressed"])
+        if self._loading:  # filled from config.json, not changed by the user
+            return
+        if self._rate_job:
+            self.root.after_cancel(self._rate_job)
+        # wait until the slider stops moving, so we don't restart the audio for every step
+        self._rate_job = self.root.after(350, lambda: self.command("set_rate", quiet=True, rate=f"{pct:+d}%"))
+
+    def _update_buttons(self) -> None:
+        state = ["!disabled"] if self.dirty else ["disabled"]
+        for b in (getattr(self, "save_btn", None), getattr(self, "revert_btn", None)):
+            if b is not None:
+                b.state(state)
+
+    def _msg_changed(self, *_) -> None:
+        """Messages fade after a few seconds; 'Unsaved changes' stays until saved."""
+        if self._msg_job:
+            self.root.after_cancel(self._msg_job)
+            self._msg_job = None
+        msg = self.msg_var.get()
+        if msg and msg not in STICKY_MESSAGES:
+            self._msg_job = self.root.after(
+                5000, lambda: self.msg_var.set("Unsaved changes" if self.dirty else ""))
+
+    # ------------------------------------------------------------ stay on top (pin)
+    def _apply_on_top(self) -> None:
+        self.root.attributes("-topmost", self.on_top)
+        ra.draw_pin(self.pin, self.on_top, "#0a64c8" if self.on_top else "#8a8a8a")
+        self.pin_label.configure(text="On top" if self.on_top else "Pin on top",
+                                 foreground="#0a64c8" if self.on_top else "#666666")
+
+    def toggle_on_top(self) -> None:
+        self.on_top = not self.on_top
+        self._apply_on_top()
+        ra.update_config(settings_on_top=self.on_top)
+        self.cfg_mtime = self._mtime()  # our own write: don't reload the form
+        self.msg_var.set("Window stays on top" if self.on_top else "Window no longer stays on top")
+
+    # ------------------------------------------------------------ read box placeholder
+    def _has_placeholder(self) -> bool:
+        return bool(self.text.tag_ranges("placeholder"))
+
+    def _show_placeholder(self) -> None:
+        if not self.text.get("1.0", "end-1c").strip():
+            self.text.delete("1.0", "end")
+            self.text.insert("1.0", PLACEHOLDER, "placeholder")
+
+    def _clear_placeholder(self, _=None) -> None:
+        if self._has_placeholder():
+            self.text.delete("1.0", "end")
+
+    def _clear_text(self) -> None:
+        self.text.delete("1.0", "end")
+        self.text.focus_set()
+
+    def _use_first_match(self) -> None:
+        if self.filtered:
+            self.voice_list.selection_clear(0, "end")
+            self.voice_list.selection_set(0)
+            self.use_voice(self.filtered[0])
 
     def _fill_from_config(self) -> None:
         self._loading = True
@@ -338,6 +520,8 @@ class SettingsApp:
         self.markdown_var.set(bool(c.get("clean_markdown", True)))
         self.code_var.set(c.get("code_blocks", "announce"))
         self.overlay_var.set(bool(c.get("show_overlay", True)))
+        self.style_var.set(c.get("overlay_style", "compact"))
+        self.inapp_var.set(bool(c.get("highlight_in_app", True)))
         self.highlight_var.set(c.get("highlight", "both"))
         self.font_var.set(int(c.get("overlay_font_size", 13)))
         self.fav_list.delete(0, "end")
@@ -347,6 +531,7 @@ class SettingsApp:
             var.set(c["hotkeys"].get(name, ""))
         self._loading = False
         self.dirty = False
+        self._update_buttons()
 
     def _collect(self) -> dict:
         return {
@@ -361,6 +546,8 @@ class SettingsApp:
             "clean_markdown": self.markdown_var.get(),
             "code_blocks": self.code_var.get() or "announce",
             "show_overlay": self.overlay_var.get(),
+            "overlay_style": self.style_var.get() or "compact",
+            "highlight_in_app": self.inapp_var.get(),
             "highlight": self.highlight_var.get() or "both",
             "overlay_font_size": max(9, min(28, int(self.font_var.get() or 13))),
             "hotkeys": {n: v.get() for n, v in self.hotkey_vars.items()},
@@ -387,6 +574,7 @@ class SettingsApp:
         self.cfg_mtime = self._mtime()
         self._set_startup(self.startup_var.get())
         self.dirty = False
+        self._update_buttons()
         if self.running:
             self.command("rebind", quiet=True)
             self.msg_var.set("Saved and applied")
@@ -513,6 +701,10 @@ class SettingsApp:
             self.speak(self.preview_var.get() or DEFAULT_PREVIEW, voice, overlay=False)
 
     def read_text(self) -> None:
+        if self._has_placeholder() or not self.text.get("1.0", "end-1c").strip():
+            self.msg_var.set("Type or paste some text first")
+            self.text.focus_set()
+            return
         self.speak(self.text.get("1.0", "end"))
 
     def read_clipboard(self) -> None:
@@ -620,6 +812,11 @@ class SettingsApp:
                 return
             if answer:
                 self.save()
+        try:
+            if self.root.state() == "normal":
+                ra.update_config(settings_geometry=self.root.geometry())  # reopen where it was
+        except (OSError, tk.TclError):
+            pass
         self.root.destroy()
 
 
@@ -633,6 +830,8 @@ def main() -> None:
         import ctypes
 
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        # Own taskbar identity, so the taskbar shows the ReadAloud logo instead of Python's.
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ReadAloud.Settings")
     except (AttributeError, OSError):
         pass
     root = tk.Tk()

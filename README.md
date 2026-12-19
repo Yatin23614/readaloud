@@ -10,10 +10,14 @@ read as "link to example.com", and code blocks are announced ("Code block in Pyt
 ## Features
 
 - **Natural voices:** 300+ Microsoft Edge neural voices in many languages (Indian English, US, UK, Hindi and more)
-- **Live highlighting:** the current word and sentence are highlighted in a small always-on-top window that doesn't steal focus
+- **Highlights the word right where you're reading:** a see-through yellow marker follows each spoken word inside the app you selected from (Word, Notepad, Edge, Chrome, Brave, the Claude app and most others). It's click-through and never changes your text. Turn it off on the Options tab
+- **Reading window that stays out of the way:** by default a slim control bar at the bottom of the screen (pause, stop, speed, pin) that doesn't steal focus or cover the text you selected. Switch **Window style** to *full* on the Options tab to see the text with the current word and sentence highlighted
+- **Live speed, 0.5× to 2×:** change speed while it's reading, using the − / + buttons or the number on the reading bar (or the mouse wheel), the Faster / Slower hotkeys, or the speed buttons on the Voice tab. It carries on from the current word, with a short pause while the new audio is fetched. 2× is the online voices' limit
+- **Pin to keep on top:** the pin on the reading bar keeps it open after reading ends, and the pin at the bottom of the settings window keeps that window above other windows
 - **Reads like a chat assistant:** Markdown cleanup, plus code blocks announced, skipped or read
 - **Global hotkeys** for read, pause, stop, next voice, faster and slower, all re-mappable
 - **Settings window** to browse and preview voices, keep favorites, set speed, pitch and volume, record hotkeys, and choose reading options
+- **Tray icon** in the taskbar's hidden icons (^): click it for Settings, or right-click to read the clipboard, pause, stop or quit
 - Starts with Windows (optional) and uses very little memory
 
 ## Privacy
@@ -75,7 +79,8 @@ Every hotkey can be changed in **ReadAloud Settings → Hotkeys** (click *Record
 
 ## Settings
 
-Open **ReadAloud Settings** from the Start Menu, or press Ctrl+Alt+O.
+Open **ReadAloud Settings** from the Start Menu, by clicking the ReadAloud icon in the
+taskbar's hidden icons (^), or by pressing Ctrl+Alt+O.
 
 - **Control:** start or stop the service, and read typed or pasted text
 - **Voice:** browse and preview all voices, manage favorites, and set speed, pitch and volume
@@ -108,7 +113,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
 **Exe:**
-1. Quit ReadAloud (Ctrl+Alt+Shift+Q).
+1. Quit ReadAloud (right-click its tray icon → Quit ReadAloud, or press Ctrl+Alt+Shift+Q).
 2. Delete `ReadAloud.exe`.
 3. Delete the **ReadAloud** and **ReadAloud Settings** shortcuts in the Start Menu folder (`Win+R` → `shell:programs`).
 4. Delete any ReadAloud shortcut in `shell:startup`.

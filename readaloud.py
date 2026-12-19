@@ -68,7 +68,8 @@ def make_shortcut(link: Path, settings: bool = False, description: str = "ReadAl
         f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({q(link)});"
         f"$s.TargetPath={q(cmd[0])};$s.Arguments={q(args)};"
         f"$s.WorkingDirectory={q(DATA_DIR if FROZEN else HERE)};$s.Description={q(description)};"
-        + (f"$s.IconLocation={q(sys.executable + ',0')};" if FROZEN else "")
+        + (f"$s.IconLocation={q(sys.executable + ',0')};" if FROZEN
+           else f"$s.IconLocation={q(str(HERE / 'assets' / 'readaloud.ico') + ',0')};")
         + "$s.Save()"
     )
     enc = base64.b64encode(ps.encode("utf-16-le")).decode()
@@ -100,6 +101,10 @@ DEFAULT_CONFIG = {
     "overlay_font_size": 13,
     "overlay_opacity": 0.96,
     "overlay_autohide_ms": 1500,
+    "highlight_in_app": True,  # mark the spoken word inside the app you read from (UI Automation)
+    "overlay_style": "compact",  # compact: small control bar only | full: text with highlighting
+    "overlay_pinned": False,  # pinned: the reading window stays open and on top after reading ends
+    "settings_on_top": False,
     "hotkeys": {
         "read_selection": "ctrl+alt+r",
         "read_clipboard": "ctrl+alt+shift+r",
@@ -408,6 +413,7 @@ class Reader:
         self.doc: Doc | None = None
         self.doc_sid = -1
         self.doc_cfg: dict = {}
+        self.start_pos = 0
         self.playing: Playing | None = None
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
@@ -436,12 +442,42 @@ class Reader:
         doc = build_doc(text, cfg)
         if not doc.chunks:
             return
+        self._start(doc, {**cfg, "show_overlay": overlay and cfg.get("show_overlay", True)}, doc.chunks)
+
+    def _start(self, doc: Doc, cfg: dict, chunks: list) -> None:
+        self.stop()
         sid = self.session
-        self.doc_cfg = {**cfg, "show_overlay": overlay and cfg.get("show_overlay", True)}
+        self.doc_cfg = cfg
         self.doc, self.doc_sid = doc, sid
+        self.start_pos = chunks[0][0] if chunks else 0  # where this session begins in the text
         audio_q: queue.Queue = queue.Queue(maxsize=3)
-        threading.Thread(target=self._synth, args=(sid, doc, cfg, audio_q), daemon=True).start()
+        threading.Thread(target=self._synth, args=(sid, doc, chunks, cfg, audio_q), daemon=True).start()
         threading.Thread(target=self._play, args=(sid, cfg, audio_q), daemon=True).start()
+
+    def position(self) -> int:
+        """Spoken-text offset of the word being read now (where a live change resumes)."""
+        p = self.playing
+        if not p or p.sid != self.session:
+            # new audio not started yet (e.g. speed pressed twice quickly): stay where we were
+            return self.start_pos
+        if p.words:
+            i = bisect.bisect_right([w[0] for w in p.words], pygame.mixer.music.get_pos()) - 1
+            if i >= 0:
+                return p.words[i][2]
+        return p.chunk[0]
+
+    def set_rate(self, rate: str) -> bool:
+        """Change speed while reading: re-synthesize from the current word. False if idle."""
+        if self.doc is None or self.state() == "idle":
+            return False
+        doc, pos = self.doc, self.position()
+        sents = [(max(a, pos), b) for a, b in doc.sentences if b > pos]
+        chunks = pack_chunks(doc.spoken, sents)
+        if not chunks:
+            return False
+        log.info("live speed %s from offset %d", rate, pos)
+        self._start(doc, {**self.doc_cfg, "rate": rate}, chunks)
+        return True
 
     def _put(self, q: queue.Queue, item, sid: int) -> bool:
         while sid == self.session:
@@ -452,8 +488,8 @@ class Reader:
                 pass
         return False
 
-    def _synth(self, sid: int, doc: Doc, cfg: dict, q: queue.Queue) -> None:
-        for a, b in doc.chunks:
+    def _synth(self, sid: int, doc: Doc, chunks: list, cfg: dict, q: queue.Queue) -> None:
+        for a, b in chunks:
             if sid != self.session:
                 return
             try:
@@ -491,6 +527,49 @@ class Reader:
 
 
 # ---------------------------------------------------------------- overlay window
+SPEEDS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]  # the online voices top out at 2x (+100%)
+
+
+def speed_text(rate_pct: int) -> str:
+    """+50 -> '1.5×'"""
+    return f"{1 + rate_pct / 100:.2f}".rstrip("0").rstrip(".") + "×"
+
+
+def speed_to_rate(x: float) -> str:
+    """1.5 -> '+50%'"""
+    return f"{max(-50, min(100, round((x - 1) * 100))):+d}%"
+
+
+def next_speed(rate_pct: int, direction: int) -> float:
+    x = 1 + rate_pct / 100
+    if direction > 0:
+        return next((s for s in SPEEDS if s > x + 1e-6), SPEEDS[-1])
+    return next((s for s in reversed(SPEEDS) if s < x - 1e-6), SPEEDS[0])
+
+
+def draw_pin(canvas, pinned: bool, color: str, size: int = 22) -> None:
+    """Draw a push-pin on a Tk canvas: upright when pinned, tilted when not."""
+    import math
+
+    canvas.delete("all")
+    s = size / 22
+    a = 0.0 if pinned else math.radians(40)
+    ca, sa = math.cos(a), math.sin(a)
+
+    def rot(points):
+        out = []
+        for x, y in points:
+            dx, dy = x - 11, y - 11
+            out += [(11 + dx * ca - dy * sa) * s, (11 + dx * sa + dy * ca) * s]
+        return out
+
+    head = [(11 + 5 * math.cos(t * math.pi / 8), 6 + 4 * math.sin(t * math.pi / 8)) for t in range(16)]
+    collar = [(7, 9), (15, 9), (17, 13), (5, 13)]
+    canvas.create_polygon(rot(head), fill=color, outline=color, smooth=True)
+    canvas.create_polygon(rot(collar), fill=color, outline=color)
+    canvas.create_line(rot([(11, 13), (11, 20)]), fill=color, width=max(1, round(2 * s)), capstyle="round")
+
+
 class Overlay:
     """Floating, non-activating window that shows the text and highlights speech."""
 
@@ -507,6 +586,8 @@ class Overlay:
         self.idle_since: float | None = None
         self.last_marks = None
         self.user_pos: tuple[int, int] | None = None
+        self.pinned = bool(load_config().get("overlay_pinned", False))
+        self.pin_hover = False
 
         self.win = tk.Toplevel(root)
         self.win.withdraw()
@@ -526,11 +607,28 @@ class Overlay:
             b.bind("<Button-1>", lambda e, f=fn: f())
             b.bind("<Enter>", lambda e, w=b: w.configure(fg="#ffd54f"))
             b.bind("<Leave>", lambda e, w=b: w.configure(fg=self.FG))
+        # pin: keep the window open and on top after reading ends
+        self.pin = tk.Canvas(head, width=22, height=22, bg=self.HEAD, highlightthickness=0, cursor="hand2")
+        self.pin.pack(side="right", padx=(0, 4))
+        self.pin.bind("<Button-1>", lambda e: self.toggle_pin())
+        self.pin.bind("<Enter>", lambda e: self._pin_hover(True))
+        self.pin.bind("<Leave>", lambda e: self._pin_hover(False))
+        self._draw_pin()
+        # live speed: − 1.5× +   (click the number for a list; mouse wheel also works)
+        plus = self._head_button(head, "+", lambda: self.step_speed(+1))
+        self.speed = tk.Label(head, text="1×", bg=self.HEAD, fg="#ffd54f", width=5,
+                              font=("Segoe UI", 10, "bold"), cursor="hand2")
+        self.speed.pack(side="right")
+        self.speed.bind("<Button-1>", self._speed_menu)
+        minus = self._head_button(head, "−", lambda: self.step_speed(-1))
+        for w in (minus, self.speed, plus):
+            w.bind("<MouseWheel>", lambda e: self.step_speed(1 if e.delta > 0 else -1))
+        self.compact = True
         for w in (head, self.title):
             w.bind("<ButtonPress-1>", self._drag_start)
             w.bind("<B1-Motion>", self._drag_move)
 
-        body = tk.Frame(self.win, bg=self.BG)
+        self.body = body = tk.Frame(self.win, bg=self.BG)
         body.pack(fill="both", expand=True)
         self.text = tk.Text(
             body, wrap="word", bg=self.BG, fg=self.FG, relief="flat", bd=0,
@@ -541,6 +639,8 @@ class Overlay:
         sb.pack(side="right", fill="y")
         self.text.pack(side="left", fill="both", expand=True)
         self.text.configure(state="disabled")
+        self.body.pack_forget()  # matches self.compact = True; _show() repacks it for "full"
+        self.shown_doc: Doc | None = None
         self._style(DEFAULT_CONFIG)
         self.root.after(40, self._tick)
 
@@ -565,6 +665,72 @@ class Overlay:
         self.win.geometry(f"+{x}+{y}")
         self.user_pos = (x, y)
 
+    def _head_button(self, head, sym: str, fn):
+        b = self.tk.Label(head, text=sym, bg=self.HEAD, fg=self.FG, font=("Segoe UI", 12, "bold"),
+                          padx=6, cursor="hand2")
+        b.pack(side="right")
+        b.bind("<Button-1>", lambda e: fn())
+        b.bind("<Enter>", lambda e: b.configure(fg="#ffd54f"))
+        b.bind("<Leave>", lambda e: b.configure(fg=self.FG))
+        return b
+
+    # ------------------------------------------------ live speed
+    def _rate_pct(self) -> int:
+        rate = (self.reader.doc_cfg or {}).get("rate") or load_config().get("rate", "+0%")
+        return parse_rate(rate)
+
+    def _refresh_speed(self) -> None:
+        self.speed.configure(text=speed_text(self._rate_pct()))
+
+    def step_speed(self, direction: int) -> None:
+        self.set_speed(next_speed(self._rate_pct(), direction))
+
+    def set_speed(self, x: float) -> None:
+        rate = speed_to_rate(x)
+        if not self.reader.set_rate(rate):  # idle: just remember it for next time
+            self.reader.doc_cfg = {**(self.reader.doc_cfg or {}), "rate": rate}
+        self._refresh_speed()
+        try:
+            update_config(rate=rate)
+        except OSError:
+            log.exception("could not save speed")
+
+    def _speed_menu(self, e) -> None:
+        m = self.tk.Menu(self.win, tearoff=0)
+        cur = 1 + self._rate_pct() / 100
+        for s in SPEEDS:
+            m.add_command(label=("✓ " if abs(s - cur) < 1e-6 else "    ") + speed_text(round((s - 1) * 100)),
+                          command=lambda s=s: self.set_speed(s))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+
+    def _draw_pin(self) -> None:
+        color = "#ffd54f" if self.pinned or self.pin_hover else self.DIM
+        draw_pin(self.pin, self.pinned, color)
+
+    def _pin_hover(self, on: bool) -> None:
+        self.pin_hover = on
+        self._draw_pin()
+
+    def _title_text(self) -> str:
+        voice = (self.reader.doc_cfg or {}).get("voice", "")
+        if voice and self.compact:
+            voice = friendly(voice)
+        base = f"ReadAloud  ·  {voice}" if voice else "ReadAloud"
+        return base + ("  ·  pinned" if self.pinned else "")
+
+    def toggle_pin(self) -> None:
+        self.pinned = not self.pinned
+        self._draw_pin()
+        self.title.configure(text=self._title_text())
+        self.idle_since = None  # unpinning while idle: start the auto-hide countdown afresh
+        try:
+            update_config(overlay_pinned=self.pinned)
+        except OSError:
+            log.exception("could not save pin state")
+
     def close(self) -> None:
         self.reader.stop()
         self.hide()
@@ -576,9 +742,15 @@ class Overlay:
 
     def _place(self) -> None:
         sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
-        w = min(int(sw * 0.6), 980)
-        h = min(int(sh * 0.3), 260)
-        x, y = self.user_pos or ((sw - w) // 2, sh - h - 90)
+        if self.compact:  # just the control bar, low on the screen, clear of the text you selected
+            self.win.update_idletasks()
+            w = max(460, self.title.winfo_reqwidth() + 300)
+            h = self.title.master.winfo_reqheight()
+            x, y = self.user_pos or ((sw - w) // 2, sh - h - 70)
+        else:
+            w = min(int(sw * 0.6), 980)
+            h = min(int(sh * 0.3), 260)
+            x, y = self.user_pos or ((sw - w) // 2, sh - h - 90)
         self.win.geometry(f"{w}x{h}+{x}+{y}")
 
     def _style(self, cfg: dict) -> None:
@@ -599,6 +771,16 @@ class Overlay:
 
     # ------------------------------------------------ content + highlighting
     def _show(self, doc: Doc, cfg: dict) -> None:
+        compact = cfg.get("overlay_style", "compact") != "full"
+        if compact != self.compact:
+            self.compact = compact
+            if compact:
+                self.body.pack_forget()
+            else:
+                self.body.pack(fill="both", expand=True)
+            if self.visible:
+                self._place()
+        self._refresh_speed()
         self._style(cfg)
         t = self.text
         t.configure(state="normal")
@@ -608,7 +790,7 @@ class Overlay:
             t.tag_add("code", f"1.0+{a}c", f"1.0+{b}c")
         t.configure(state="disabled")
         t.yview_moveto(0)
-        self.title.configure(text=f"ReadAloud  ·  {cfg.get('voice', '')}")
+        self.title.configure(text=self._title_text())
         self.last_marks = None
         if not self.visible:
             self._place()
@@ -629,7 +811,12 @@ class Overlay:
         doc, cfg = r.doc, r.doc_cfg
         if doc is not None and r.doc_sid != self.shown_sid:
             self.shown_sid = r.doc_sid
-            if cfg.get("show_overlay", True):
+            if doc is self.shown_doc and self.visible:
+                # same text restarted at a new speed: keep the window as it is
+                self._refresh_speed()
+                self.last_marks = None
+            elif cfg.get("show_overlay", True):
+                self.shown_doc = doc
                 self._show(doc, cfg)
             else:
                 self.hide()
@@ -637,11 +824,15 @@ class Overlay:
             return
 
         if r.state() == "idle":
+            if self.pinned:  # pinned: stay open (and on top) until unpinned or closed
+                return
             self.idle_since = self.idle_since or time.time()
             if time.time() - self.idle_since > int(cfg.get("overlay_autohide_ms", 1500)) / 1000:
                 self.hide()
             return
         self.idle_since = None
+        if self.compact:  # no text shown, nothing to highlight
+            return
 
         p = r.playing
         if not p or p.sid != r.session or r.doc_sid != p.sid:
@@ -699,6 +890,7 @@ def friendly(voice: str) -> str:
 class App:
     def __init__(self) -> None:
         self.reader = Reader()
+        self.highlighter = None  # SourceHighlighter, set in main() once Tk exists
 
     def announce(self, text: str) -> None:
         cfg = load_config()
@@ -707,9 +899,13 @@ class App:
 
     def read_selection(self) -> None:
         cfg = load_config()
+        hl = self.highlighter if cfg.get("highlight_in_app", True) else None
+        in_app = bool(hl and hl.capture())  # while the source app still has focus
         text = grab_selection(cfg.get("restore_clipboard", True))
         if text.strip():
             self.reader.speak(text, cfg)
+            if in_app:
+                hl.attach(self.reader.doc)
         else:
             log.info("nothing selected")
 
@@ -734,7 +930,9 @@ class App:
         step = int(cfg.get("rate_step_percent", 10))
         new = max(-50, min(100, parse_rate(cfg["rate"]) + direction * step))
         update_config(rate=f"{new:+d}%")
-        self.announce(f"Speed {new:+d} percent")
+        if self.reader.set_rate(f"{new:+d}%"):  # reading now: change speed live, no announcement
+            return
+        self.announce(f"Speed {speed_text(new)}")
 
     @staticmethod
     def open_settings() -> None:
@@ -748,11 +946,43 @@ class App:
 
     def quit(self) -> None:
         self.reader.stop()
+        if _tray is not None:
+            _tray.stop()
         log.info("quit")
         os._exit(0)
 
 
 _hotkey_handles: list = []
+_tray = None  # the notification-area icon, once the service is running
+
+
+def start_tray(app: App) -> None:
+    """Icon in the taskbar's hidden icons (^): click for Settings, right-click for the menu."""
+    global _tray
+    from systray import SysTray
+
+    def background(fn):  # menu actions run off the tray thread, like hotkeys do
+        def run():
+            def target():
+                try:
+                    fn()
+                except Exception:
+                    log.exception("tray action failed")
+            threading.Thread(target=target, daemon=True).start()
+        return run
+
+    hotkey = load_config()["hotkeys"].get("read_selection") or "a hotkey"
+    _tray = SysTray(
+        "ReadAloud", HERE / "assets" / "readaloud.ico",
+        [("Settings…", background(app.open_settings)),
+         ("Read clipboard", background(app.read_clipboard)),
+         ("Pause / resume", background(app.reader.pause_resume)),
+         ("Stop reading", background(app.reader.stop)),
+         None,
+         ("Quit ReadAloud", background(app.quit))],
+        on_click=background(app.open_settings),
+        tooltip=f"ReadAloud: select text and press {hotkey.title()}",
+    ).start()
 
 
 def unbind_hotkeys() -> None:
@@ -822,6 +1052,9 @@ def handle_command(app: App, msg: dict) -> dict:
         app.reader.stop()
     elif cmd == "pause_resume":
         app.reader.pause_resume()
+    elif cmd == "set_rate":  # live speed change from the settings window
+        rate = speed_to_rate(1 + parse_rate(str(msg.get("rate", ""))) / 100)
+        return {"ok": True, "live": app.reader.set_rate(rate), "state": app.reader.state()}
     elif cmd == "unbind":
         unbind_hotkeys()
     elif cmd == "rebind":
@@ -905,7 +1138,14 @@ def main() -> None:
     root.withdraw()
     app = App()
     Overlay(root, app.reader)
+    try:
+        from highlight import SourceHighlighter
+
+        app.highlighter = SourceHighlighter(root, app.reader)
+    except Exception:
+        log.exception("in-app highlighting unavailable")
     bind_hotkeys(app)
+    start_tray(app)
     threading.Thread(target=serve, args=(lock, app), daemon=True).start()
     log.info("ReadAloud %s started", __version__)
     if FROZEN and first_run:

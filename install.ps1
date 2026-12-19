@@ -38,6 +38,7 @@ function New-Shortcut($path, $script, $description) {
     $s.Arguments = '"' + (Join-Path $here $script) + '"'
     $s.WorkingDirectory = $here
     $s.Description = $description
+    $s.IconLocation = (Join-Path $here 'assets\readaloud.ico') + ',0'
     $s.Save()
     Write-Host "Created $path"
 }
