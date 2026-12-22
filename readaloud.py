@@ -314,7 +314,7 @@ def build_doc(text: str, cfg: dict) -> Doc:
             pos = m.end()
     prose(text[pos:])
     doc.sentences = sentence_spans(doc.spoken)
-    doc.chunks = pack_chunks(doc.spoken, doc.sentences)
+    doc.chunks = pack_chunks(doc.spoken, doc.sentences, max_len=chunk_len(cfg.get("rate", "")))
     return doc
 
 
@@ -415,7 +415,7 @@ def web_proxy() -> str | None:
 async def synthesize(text: str, cfg: dict) -> tuple[bytes, list]:
     """Return (mp3 bytes, [(offset_ms, duration_ms, word), ...])."""
     comm = edge_tts.Communicate(
-        text, cfg["voice"], rate=cfg["rate"], pitch=cfg["pitch"], boundary="WordBoundary",
+        text, cfg["voice"], rate=f"{max(-50, parse_rate(cfg['rate'])):+d}%", pitch=cfg["pitch"], boundary="WordBoundary",
         proxy=web_proxy(),
     )
     buf = bytearray()
@@ -425,7 +425,30 @@ async def synthesize(text: str, cfg: dict) -> tuple[bytes, list]:
             buf += part["data"]
         elif part["type"] == "WordBoundary":
             words.append((part["offset"] / 10_000, part["duration"] / 10_000, part["text"]))
+    factor = slow_factor(cfg["rate"])
+    if buf and factor > 1:
+        return await asyncio.to_thread(slow_audio, bytes(buf), words, factor)
     return bytes(buf), words
+
+
+def slow_factor(rate: str) -> float:
+    """How much longer to make the audio after the service has done its slowest, 0.5x."""
+    return max(1.0, 0.5 / max(0.1, 1 + parse_rate(rate) / 100))
+
+
+def slow_audio(mp3: bytes, words: list, factor: float) -> tuple[bytes, list]:
+    from slow import slow_wav
+
+    freq, size, channels = pygame.mixer.get_init()
+    if size != -16:
+        raise RuntimeError(f"unexpected sound format {size}")
+    wav = slow_wav(pygame.mixer.Sound(io.BytesIO(mp3)).get_raw(), freq, channels, factor)
+    return wav, [(off * factor, dur * factor, word) for off, dur, word in words]
+
+
+def chunk_len(rate: str) -> int:
+    """Characters per request: shorter when slowed down, so sound starts soon and stays small."""
+    return round(450 / slow_factor(rate))
 
 
 TRIES = 3
@@ -438,6 +461,8 @@ def is_unreadable(exc: Exception) -> bool:
 
 
 def explain_error(exc: Exception) -> str:
+    if isinstance(exc, ImportError):
+        return "Speeds below 0.5× need one more package. Run install.sh again."
     if is_unreadable(exc):
         return "This voice can't read that text. Try a voice for its language."
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError, FutureTimeout)):
@@ -548,7 +573,7 @@ class Reader:
             return False
         doc, pos = self.doc, self.position()
         sents = [(max(a, pos), b) for a, b in doc.sentences if b > pos]
-        chunks = pack_chunks(doc.spoken, sents)
+        chunks = pack_chunks(doc.spoken, sents, max_len=chunk_len(rate))
         if not chunks:
             return False
         log.info("live speed %s from offset %d", rate, pos)
@@ -606,7 +631,7 @@ class Reader:
                     return
                 data, chunk, words = item
                 buf = io.BytesIO(data)
-                pygame.mixer.music.load(buf, "mp3")
+                pygame.mixer.music.load(buf, "wav" if data[:4] == b"RIFF" else "mp3")
                 pygame.mixer.music.set_volume(max(0.0, min(1.0, float(cfg.get("volume", 1.0)))))
                 pygame.mixer.music.play()
                 self.playing = Playing(sid, chunk, words)
@@ -619,7 +644,10 @@ class Reader:
 
 
 # ---------------------------------------------------------------- overlay window
-SPEEDS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]  # the online voices top out at 2x (+100%)
+# The online voices do 0.5x to 2x; slower than that is made here (see slow.py).
+SPEEDS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]  # the - and + buttons
+FINE_SPEEDS = [round(k / 10, 1) for k in range(1, 21)]  # the mouse wheel and the list
+MIN_RATE, MAX_RATE = -90, 100
 
 
 def speed_text(rate_pct: int) -> str:
@@ -629,14 +657,14 @@ def speed_text(rate_pct: int) -> str:
 
 def speed_to_rate(x: float) -> str:
     """1.5 -> '+50%'"""
-    return f"{max(-50, min(100, round((x - 1) * 100))):+d}%"
+    return f"{max(MIN_RATE, min(MAX_RATE, round((x - 1) * 100))):+d}%"
 
 
-def next_speed(rate_pct: int, direction: int) -> float:
+def next_speed(rate_pct: int, direction: int, speeds: list = SPEEDS) -> float:
     x = 1 + rate_pct / 100
     if direction > 0:
-        return next((s for s in SPEEDS if s > x + 1e-6), SPEEDS[-1])
-    return next((s for s in reversed(SPEEDS) if s < x - 1e-6), SPEEDS[0])
+        return next((s for s in speeds if s > x + 1e-6), speeds[-1])
+    return next((s for s in reversed(speeds) if s < x - 1e-6), speeds[0])
 
 
 class Overlay:
@@ -658,6 +686,9 @@ class Overlay:
         self.idle_since: float | None = None
         self.last_marks = None
         self.user_pos: tuple[int, int] | None = None
+        self.speed_list = None  # the open list of speeds
+        self._new_rate: str | None = None  # chosen, but not applied yet
+        self._rate_job = None
         self.pinned = bool(load_config().get("overlay_pinned", False))
 
         self.win = tk.Toplevel(root)
@@ -690,16 +721,16 @@ class Overlay:
         self.pin = self._head_button(head, "pin", self.toggle_pin)
         self._divider(head)
         # live speed: − 1.5× +   (click the number for a list; mouse wheel also works)
-        plus = self._head_button(head, "plus", lambda: self.step_speed(+1))
+        self._head_button(head, "plus", lambda: self.step_speed(+1))
         self.speed = tk.Label(head, text="1×", bg=self.HEAD, fg=self.ACCENT, width=5,
                               font=glass.ui_font(root, 11, True), cursor="hand2")
         self.speed.pack(side="right")
         self.speed.bind("<Button-1>", self._speed_menu)
-        minus = self._head_button(head, "minus", lambda: self.step_speed(-1))
-        for w in (minus, self.speed, plus):
-            w.bind("<MouseWheel>", lambda e: self.step_speed(1 if e.delta > 0 else -1))
-            w.bind("<Button-4>", lambda e: self.step_speed(+1))  # the wheel on Linux
-            w.bind("<Button-5>", lambda e: self.step_speed(-1))
+        self._head_button(head, "minus", lambda: self.step_speed(-1))
+        for w in (head, *head.winfo_children()):  # scroll anywhere on the bar
+            w.bind("<MouseWheel>", lambda e: self.step_speed(1 if e.delta > 0 else -1, FINE_SPEEDS))
+            w.bind("<Button-4>", lambda e: self.step_speed(+1, FINE_SPEEDS))  # the wheel on Linux
+            w.bind("<Button-5>", lambda e: self.step_speed(-1, FINE_SPEEDS))
         self._draw_pin()
         self._play_state = None
         self.compact = True
@@ -732,7 +763,7 @@ class Overlay:
             self.root.after(600, self.show_bar)
 
     # ------------------------------------------------ window behaviour
-    def _no_activate(self) -> None:
+    def _no_activate(self, win=None) -> None:
         """Keep focus (and the selection) in the app you're reading from."""
         if LINUX:
             return  # windows without a frame never take focus on X11
@@ -740,7 +771,7 @@ class Overlay:
             import ctypes
 
             u = ctypes.windll.user32
-            hwnd = u.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+            hwnd = u.GetParent((win or self.win).winfo_id()) or (win or self.win).winfo_id()
             ex = u.GetWindowLongW(hwnd, -20)
             u.SetWindowLongW(hwnd, -20, ex | 0x08000000 | 0x00000080)  # NOACTIVATE | TOOLWINDOW
         except (AttributeError, OSError):
@@ -808,17 +839,25 @@ class Overlay:
 
     # ------------------------------------------------ live speed
     def _rate_pct(self) -> int:
-        rate = (self.reader.doc_cfg or {}).get("rate") or load_config().get("rate", "+0%")
+        rate = self._new_rate or (self.reader.doc_cfg or {}).get("rate") or load_config().get("rate", "+0%")
         return parse_rate(rate)
 
     def _refresh_speed(self) -> None:
         self.speed.configure(text=speed_text(self._rate_pct()))
 
-    def step_speed(self, direction: int) -> None:
-        self.set_speed(next_speed(self._rate_pct(), direction))
+    def step_speed(self, direction: int, speeds: list = SPEEDS) -> None:
+        self.set_speed(next_speed(self._rate_pct(), direction, speeds))
 
     def set_speed(self, x: float) -> None:
-        rate = speed_to_rate(x)
+        """Show the new speed at once; apply it when the scrolling or clicking pauses."""
+        self._new_rate = speed_to_rate(x)
+        self._refresh_speed()
+        if self._rate_job:
+            self.root.after_cancel(self._rate_job)
+        self._rate_job = self.root.after(300, self._apply_speed)
+
+    def _apply_speed(self) -> None:
+        rate, self._new_rate, self._rate_job = self._new_rate, None, None
         if not self.reader.set_rate(rate):  # idle: just remember it for next time
             self.reader.doc_cfg = {**(self.reader.doc_cfg or {}), "rate": rate}
         self._refresh_speed()
@@ -827,16 +866,73 @@ class Overlay:
         except OSError:
             log.exception("could not save speed")
 
-    def _speed_menu(self, e) -> None:
-        m = self.tk.Menu(self.win, tearoff=0)
-        cur = 1 + self._rate_pct() / 100
-        for s in SPEEDS:
-            m.add_command(label=("✓ " if abs(s - cur) < 1e-6 else "    ") + speed_text(round((s - 1) * 100)),
-                          command=lambda s=s: self.set_speed(s))
-        try:
-            m.tk_popup(e.x_root, e.y_root)
-        finally:
-            m.grab_release()
+    def _speed_menu(self, _=None) -> None:
+        """A small scrolling list of speeds above the number; click the number again to close."""
+        if self.speed_list is not None:
+            self._close_speeds()
+            return
+        tk = self.tk
+        self.speed_list = pop = tk.Toplevel(self.root)
+        pop.withdraw()
+        pop.overrideredirect(True)
+        pop.attributes("-topmost", True)
+        pop.configure(bg="#3a3a44")
+        lb = tk.Listbox(pop, height=7, width=7, font=glass.ui_font(self.root, 11), bg="#1c1c22", fg="#f5f5f7",
+                        selectbackground=self.ACCENT, selectforeground="#111111", activestyle="none",
+                        justify="center", relief="flat", bd=0, highlightthickness=0, exportselection=False)
+        sb = tk.Scrollbar(pop, command=lb.yview, width=10, bg="#4a4a55", troughcolor="#1c1c22",
+                          activebackground="#6a6a75", bd=0, highlightthickness=0, elementborderwidth=0)
+        lb.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y", padx=(0, 1), pady=1)
+        lb.pack(side="left", padx=(1, 0), pady=1)
+        speeds = FINE_SPEEDS[::-1]  # fastest on top
+        lb.insert("end", *[speed_text(round((s - 1) * 100)) for s in speeds])
+        now = 1 + self._rate_pct() / 100
+        current = min(range(len(speeds)), key=lambda k: abs(speeds[k] - now))
+        lb.selection_set(current)
+        lb.yview(max(0, current - 3))
+        for event, step in (("<Button-4>", -2), ("<Button-5>", 2)):  # the wheel on Linux
+            lb.bind(event, lambda e, n=step: (lb.yview_scroll(n, "units"), "break")[1])
+
+        def choose(e) -> None:
+            k = lb.nearest(e.y)
+            self._close_speeds()
+            self.set_speed(speeds[k])
+
+        lb.bind("<ButtonRelease-1>", choose)
+        lb.bind("<Motion>", lambda e: (lb.selection_clear(0, "end"), lb.selection_set(lb.nearest(e.y))))
+        pop.update_idletasks()
+        w, h = pop.winfo_reqwidth(), pop.winfo_reqheight()
+        x = self.speed.winfo_rootx() + (self.speed.winfo_width() - w) // 2
+        y = self.win.winfo_rooty() - h - 6
+        if y < 0:  # the bar was dragged to the top of the screen
+            y = self.win.winfo_rooty() + self.win.winfo_height() + 6
+        pop.geometry(f"{w}x{h}+{x}+{y}")
+        pop.deiconify()
+        self._no_activate(pop)
+        self._speeds_seen = time.time()
+        self._watch_speeds()
+
+    def _watch_speeds(self) -> None:
+        """Close the list once the pointer has been away from it and the bar for a moment."""
+        pop = self.speed_list
+        if pop is None:
+            return
+        px, py = self.root.winfo_pointerxy()
+        near = any(w.winfo_rootx() - 12 <= px <= w.winfo_rootx() + w.winfo_width() + 12
+                   and w.winfo_rooty() - 12 <= py <= w.winfo_rooty() + w.winfo_height() + 12
+                   for w in (pop, self.win))
+        if near:
+            self._speeds_seen = time.time()
+        if not self.visible or time.time() - self._speeds_seen > 1.2:
+            self._close_speeds()
+        else:
+            self.root.after(150, self._watch_speeds)
+
+    def _close_speeds(self) -> None:
+        if self.speed_list is not None:
+            self.speed_list.destroy()
+            self.speed_list = None
 
     def _draw_pin(self) -> None:
         self._set_icon(self.pin, "pinned" if self.pinned else "pin", self._rest_color(self.pin))
@@ -1078,7 +1174,7 @@ class App:
     def change_rate(self, direction: int) -> None:
         cfg = load_config()
         step = int(cfg.get("rate_step_percent", 10))
-        new = max(-50, min(100, parse_rate(cfg["rate"]) + direction * step))
+        new = max(MIN_RATE, min(MAX_RATE, parse_rate(cfg["rate"]) + direction * step))
         update_config(rate=f"{new:+d}%")
         if self.reader.set_rate(f"{new:+d}%"):  # reading now: change speed live, no announcement
             return
@@ -1305,9 +1401,9 @@ def main() -> None:
         return
     if args[:1] == ["--say"]:
         cfg = load_config()
-        data, _ = asyncio.run(synthesize(" ".join(args[1:]) or "Hello, this is ReadAloud.", cfg))
         pygame.mixer.init()
-        pygame.mixer.music.load(io.BytesIO(data), "mp3")
+        data, _ = asyncio.run(synthesize(" ".join(args[1:]) or "Hello, this is ReadAloud.", cfg))
+        pygame.mixer.music.load(io.BytesIO(data), "wav" if data[:4] == b"RIFF" else "mp3")
         pygame.mixer.music.play()
         while pygame.mixer.music.get_busy():
             time.sleep(0.05)

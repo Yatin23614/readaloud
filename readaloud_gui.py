@@ -492,14 +492,14 @@ class SettingsApp:
         presets = ttk.Frame(sf)
         presets.grid(row=0, column=1, columnspan=3, sticky="w", padx=6, pady=(2, 2))
         self.speed_buttons = {}
-        for s in ra.SPEEDS:
+        for s in (0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0):
             pct = round((s - 1) * 100)
             b = ttk.Button(presets, text=ra.speed_text(pct), width=5,
                            command=lambda p=pct: self.rate_var.set(p))
             b.pack(side="left", padx=(0, 4))
             self.speed_buttons[pct] = b
             Tooltip(b, "Changes the speed right away, even in the middle of reading")
-        self._slider(sf, 1, "Speed", self.rate_var, -50, 100, "", 0, fmt=ra.speed_text)
+        self._slider(sf, 1, "Speed", self.rate_var, ra.MIN_RATE, ra.MAX_RATE, "", 0, fmt=ra.speed_text)
         self._slider(sf, 2, "Pitch", self.pitch_var, -50, 50, " Hz", 0)
         self._slider(sf, 3, "Volume", self.volume_var, 0, 100, "%", 100)
 
@@ -523,6 +523,9 @@ class SettingsApp:
         ttk.Label(parent, text=label, width=8).grid(row=row, column=0, sticky="w")
         scale = ttk.Scale(parent, from_=lo, to=hi, orient="horizontal",
                           command=lambda v: var.set(int(round(float(v)))))
+        for event, step in (("<MouseWheel>", None), ("<Button-4>", 1), ("<Button-5>", -1)):
+            scale.bind(event, lambda e, n=step: var.set(  # scroll over a slider to move it
+                max(lo, min(hi, var.get() + 10 * (n or (1 if e.delta > 0 else -1))))))
         scale.grid(row=row, column=1, sticky="ew", padx=6, pady=3)
         value = ttk.Label(parent, width=7, anchor="e")
         value.grid(row=row, column=2)
