@@ -1,7 +1,7 @@
 edge-tts>=7.0
 pygame>=2.1
 sv-ttk>=2.6
-numpy>=1.26
+numpy>=1.21
 keyboard>=0.13.5; sys_platform == "win32"
 pyperclip>=1.8; sys_platform == "win32"
 comtypes>=1.4; sys_platform == "win32"

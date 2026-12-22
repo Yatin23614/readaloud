@@ -24,7 +24,7 @@ if [ -n "${SUDO_USER:-}" ]; then
   exit 1
 fi
 
-packages=(python3-tk python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0
+packages=(python3-tk python3-venv python3-numpy python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0
           gir1.2-ayatanaappindicator3-0.1 at-spi2-core xclip wl-clipboard libglib2.0-bin fonts-ubuntu)
 missing=()
 for p in "${packages[@]}"; do
@@ -35,7 +35,7 @@ if [ ${#missing[@]} -gt 0 ]; then
   echo "This can take a few minutes on a slow connection. Please let it finish."
   sudo=""; [ "$(id -u)" -eq 0 ] || sudo="sudo"
   $sudo apt-get update -qq || echo "Some package lists could not be refreshed; continuing."
-  $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"
+  $sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y "${missing[@]}"
 fi
 
 # Use the system's own Python: Tk and the GNOME bindings are installed for that one, not for
@@ -53,8 +53,24 @@ fi
 echo "Using $("$python" --version) ($python)"
 
 echo "Installing Python packages..."
-"$python" -m venv --clear --system-site-packages "$venv"
-"$venv/bin/python" -m pip install --disable-pip-version-check -r "$here/requirements.txt"
+# Keep a working environment, so that a failed update never breaks the installed app.
+if ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
+  "$python" -m venv --clear --system-site-packages "$venv"
+fi
+tries=6
+for try in $(seq "$tries"); do  # finished downloads are cached, so each try gets further
+  if "$venv/bin/python" -m pip install --disable-pip-version-check --prefer-binary \
+      --timeout 90 --retries 5 -r "$here/requirements.txt" 2>"$venv/pip-errors.log"; then
+    break
+  fi
+  if [ "$try" -eq "$tries" ]; then
+    tail -n 3 "$venv/pip-errors.log" >&2
+    echo "The downloads kept failing. Check your internet and run this again; it continues where it stopped." >&2
+    exit 1
+  fi
+  echo "The download was interrupted. Trying again ($((try + 1)) of $tries)..."
+  sleep $((try * 2))
+done
 
 mkdir -p "$bin"
 printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$venv/bin/python" "$here/ctl.py" > "$bin/readaloud"
