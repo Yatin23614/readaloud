@@ -131,7 +131,7 @@ DEFAULT_CONFIG = {
     "overlay_pinned": False,  # pinned: the reading window stays open and on top after reading ends
     "settings_on_top": False,
     "hotkeys": {
-        "read_selection": "ctrl+alt+r",
+        "read_selection": "ctrl+`",
         "read_clipboard": "ctrl+alt+shift+r",
         "stop": "ctrl+alt+s",
         "pause_resume": "ctrl+alt+p",

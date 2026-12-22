@@ -1,6 +1,6 @@
 # ReadAloud
 
-Select text anywhere on Windows or Ubuntu, press **Ctrl+Alt+R**, and hear it read in a natural
+Select text anywhere on Windows or Ubuntu, press **Ctrl+\`**, and hear it read in a natural
 Microsoft neural voice, with a floating window that highlights each word as it's spoken.
 
 It reads the way a chat app's read-aloud does: Markdown symbols aren't spoken, links are
@@ -38,7 +38,7 @@ over `127.0.0.1` (localhost).
 1. Download **`ReadAloud.exe`** from the [latest release](https://github.com/Yatin23614/readaloud/releases/latest).
 2. Put it somewhere permanent (for example `Documents\ReadAloud\`) and double-click it.
 3. On first run it adds **ReadAloud** and **ReadAloud Settings** to the Start Menu and opens the settings window.
-   Then select text anywhere and press **Ctrl+Alt+R**.
+   Then select text anywhere and press **Ctrl+\`**.
 
 The exe isn't code-signed, so Windows SmartScreen may say *"Windows protected your PC"*.
 Click **More info → Run anyway**. To verify the download, compare its SHA256 with the
@@ -106,7 +106,7 @@ Select text in any app, then press:
 
 | Hotkey | Action |
 |---|---|
-| **Ctrl+Alt+R** | Read selected text |
+| **Ctrl+\`** | Read selected text |
 | Ctrl+Alt+Shift+R | Read the clipboard |
 | Ctrl+Alt+P | Pause / resume |
 | Ctrl+Alt+S | Stop |

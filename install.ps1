@@ -52,6 +52,6 @@ if ($StartAtLogin) {
 
 if (-not $NoStart) {
     Start-Process -FilePath $pythonw -ArgumentList ('"' + (Join-Path $here 'readaloud.py') + '"') -WorkingDirectory $here
-    Write-Host 'ReadAloud is running. Select text anywhere and press Ctrl+Alt+R.' -ForegroundColor Green
+    Write-Host 'ReadAloud is running. Select text anywhere and press Ctrl+`.' -ForegroundColor Green
 }
 Write-Host 'Open "ReadAloud Settings" from the Start Menu (or press Ctrl+Alt+O) to change voices and hotkeys.'

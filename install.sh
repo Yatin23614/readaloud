@@ -32,9 +32,10 @@ for p in "${packages[@]}"; do
 done
 if [ ${#missing[@]} -gt 0 ]; then
   echo "Installing system packages: ${missing[*]}"
+  echo "This can take a few minutes on a slow connection. Please let it finish."
   sudo=""; [ "$(id -u)" -eq 0 ] || sudo="sudo"
   $sudo apt-get update -qq || echo "Some package lists could not be refreshed; continuing."
-  $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+  $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"
 fi
 
 # Use the system's own Python: Tk and the GNOME bindings are installed for that one, not for
@@ -53,7 +54,7 @@ echo "Using $("$python" --version) ($python)"
 
 echo "Installing Python packages..."
 "$python" -m venv --clear --system-site-packages "$venv"
-"$venv/bin/python" -m pip install --disable-pip-version-check -q -r "$here/requirements.txt"
+"$venv/bin/python" -m pip install --disable-pip-version-check -r "$here/requirements.txt"
 
 mkdir -p "$bin"
 printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$venv/bin/python" "$here/ctl.py" > "$bin/readaloud"
@@ -64,7 +65,7 @@ if [ "$start" -eq 1 ]; then
   if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
     "$bin/readaloud" quit >/dev/null 2>&1 && sleep 1 || true  # replace a running older copy
     "$bin/readaloud" start
-    echo "ReadAloud is running. Select text anywhere and press Ctrl+Alt+R."
+    echo "ReadAloud is running. Select text anywhere and press Ctrl+\`."
   else
     echo "No desktop session here, so ReadAloud was not started."
   fi

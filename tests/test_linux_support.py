@@ -23,6 +23,8 @@ def test_combos():
 def test_recorded_keys_use_the_same_spelling_as_the_defaults():
     assert ls.combo_from_event(0x4 | 0x8, "Prior") == "ctrl+alt+page up"
     assert ls.combo_from_event(0x4 | 0x8 | 0x1, "R") == "ctrl+alt+shift+r"
+    assert ls.combo_from_event(0x4, "grave") == "ctrl+`"
+    assert ls.accelerator("ctrl+`") == "<Control>grave"
     assert ls.combo_from_event(0x4, "Control_L") is None
     assert ls.combo_from_event(0, "Escape") == "esc"
 
