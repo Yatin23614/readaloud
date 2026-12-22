@@ -48,4 +48,5 @@ out = Path(__file__).resolve().parent / "assets"
 out.mkdir(exist_ok=True)
 img.save(out / "readaloud.ico", sizes=[(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)])
 img.resize((512, 512), Image.LANCZOS).save(out / "readaloud.png")
+img.resize((36, 36), Image.LANCZOS).save(out / "readaloud-36.png")  # settings window sidebar
 print("wrote", out / "readaloud.ico")
