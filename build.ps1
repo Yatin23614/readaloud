@@ -11,6 +11,7 @@ $py = '.\.venv\Scripts\python.exe'
 & $py make_icon.py
 & $py -m PyInstaller --noconfirm --clean --onefile --windowed --name ReadAloud `
     --icon assets\readaloud.ico --add-data "assets\readaloud.ico;assets" `
+    --add-data "assets\readaloud-36.png;assets" `
     --exclude-module PIL app.py
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
 

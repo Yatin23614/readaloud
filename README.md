@@ -1,20 +1,24 @@
 # ReadAloud
 
-Select text anywhere on Windows, press **Ctrl+Alt+R**, and hear it read in a natural
+Select text anywhere on Windows or Ubuntu, press **Ctrl+Alt+R**, and hear it read in a natural
 Microsoft neural voice, with a floating window that highlights each word as it's spoken.
 
 It reads the way a chat app's read-aloud does: Markdown symbols aren't spoken, links are
 read as "link to example.com", and code blocks are announced ("Code block in Python,
 12 lines") instead of being read out symbol by symbol.
 
+![Choosing a voice](docs/voice-page.png)
+
 ## Features
 
+- **Describe the voice you want:** type "calm Indian woman" or "deep older Hindi man" on the Voice page, and ReadAloud picks the closest voice, sets its speed and pitch, and plays it. This is a word list on your computer: it shapes Microsoft's voices and doesn't clone or invent a speaker
+- **Indian voices first:** Indian English (Neerja, Prabhat), Hindi, Tamil, Telugu, Bengali, Marathi, Gujarati, Kannada, Malayalam and Urdu, each previewed in its own language
 - **Natural voices:** 300+ Microsoft Edge neural voices in many languages (Indian English, US, UK, Hindi and more)
-- **Highlights the word right where you're reading:** a see-through yellow marker follows each spoken word inside the app you selected from (Word, Notepad, Edge, Chrome, Brave, the Claude app and most others). It's click-through and never changes your text. Turn it off on the Options tab
+- **Highlights the word right where you're reading:** a see-through yellow marker follows each spoken word inside the app you selected from (Word, Notepad, Edge, Chrome, Brave, the Claude app and most others). It's click-through and never changes your text. Turn it off on the Options page
 - **Glass look (inspired by Apple's Liquid Glass):** the reading bar is a frosted-glass pill that blurs what's behind it, with Windows 11 icons. The settings window uses the Windows 11 theme in light or dark (following Windows) with a Mica title bar
-- **▶ Start reading button:** with nothing playing, ▶ on the reading bar reads the text you've selected in any app. Pin the bar to keep it on screen (or use **Show reading bar** in the tray menu or on the Control tab)
-- **Reading window that stays out of the way:** by default a slim control bar at the bottom of the screen (play, stop, speed, pin) that doesn't steal focus or cover the text you selected. Switch **Window style** to *full* on the Options tab to see the text with the current word and sentence highlighted
-- **Live speed, 0.5× to 2×:** change speed while it's reading, using the − / + buttons or the number on the reading bar (or the mouse wheel), the Faster / Slower hotkeys, or the speed buttons on the Voice tab. It carries on from the current word, with a short pause while the new audio is fetched. 2× is the online voices' limit
+- **▶ Start reading button:** with nothing playing, ▶ on the reading bar reads the text you've selected in any app. Pin the bar to keep it on screen (or use **Show reading bar** in the tray menu or on the Read page)
+- **Reading window that stays out of the way:** by default a slim control bar at the bottom of the screen (play, stop, speed, pin) that doesn't steal focus or cover the text you selected. Switch **Window style** to *full* on the Options page to see the text with the current word and sentence highlighted
+- **Live speed, 0.5× to 2×:** change speed while it's reading, using the − / + buttons or the number on the reading bar (or the mouse wheel), the Faster / Slower hotkeys, or the speed buttons on the Voice page. It carries on from the current word, with a short pause while the new audio is fetched. 2× is the online voices' limit
 - **Pin to keep on top:** the pin on the reading bar keeps it open after reading ends, and the pin at the bottom of the settings window keeps that window above other windows
 - **Reads like a chat assistant:** Markdown cleanup, plus code blocks announced, skipped or read
 - **Global hotkeys** for read, pause, stop, next voice, faster and slower, all re-mappable
@@ -43,7 +47,41 @@ Click **More info → Run anyway**. To verify the download, compare its SHA256 w
 The exe keeps its settings and log in `%APPDATA%\ReadAloud`. To start it with Windows,
 tick *Start ReadAloud when I sign in* in Settings → Options.
 
-## Install from source (Python)
+## Install on Ubuntu
+
+Needs Ubuntu 22.04 or newer and an internet connection.
+
+```bash
+git clone https://github.com/Yatin23614/readaloud.git
+cd readaloud
+./install.sh --start-at-login
+```
+
+Run it without `sudo`; it asks for your password only if system packages are missing. It adds
+**ReadAloud** and **ReadAloud Settings** to your apps, and a `readaloud` command:
+
+```bash
+readaloud read_selection        # any hotkey action: pause_resume, stop, faster, next_voice...
+readaloud say "Namaste"         # read some text
+readaloud --help
+```
+
+Settings and the log are in `~/.config/readaloud`. Keep the folder where it is after
+installing; the shortcuts point to it.
+
+How it differs from Windows:
+
+- It reads the text you've highlighted directly, so the clipboard isn't used.
+- **Hotkeys:** on Xorg, ReadAloud listens for them itself. On Wayland (Ubuntu's default) it adds
+  them to GNOME's custom shortcuts and removes them when it quits. On other Wayland desktops,
+  add shortcuts yourself that run `readaloud read_selection` and so on.
+- **Highlighting inside the app** works on Xorg, in apps that support Linux accessibility
+  (gedit, GNOME Text Editor, LibreOffice, Firefox). On Wayland, set **Window style** to *full* to
+  follow the words in ReadAloud's own window.
+- The reading bar has a solid background instead of blurred glass.
+- If your network needs a proxy, set `https_proxy` in `/etc/environment`.
+
+## Install from source on Windows (Python)
 
 Requirements:
 - Windows 10 or 11
@@ -84,13 +122,13 @@ Every hotkey can be changed in **ReadAloud Settings → Hotkeys** (click *Record
 Open **ReadAloud Settings** from the Start Menu, by clicking the ReadAloud icon in the
 taskbar's hidden icons (^), or by pressing Ctrl+Alt+O.
 
-- **Control:** start or stop the service, and read typed or pasted text
-- **Voice:** browse and preview all voices, manage favorites, and set speed, pitch and volume
+- **Read:** read typed or pasted text, and show the reading bar
+- **Voice:** describe a voice, browse and preview all voices, manage favorites, and set speed, pitch and volume
 - **Hotkeys:** record new key combinations
 - **Options:** start at sign-in, clipboard restore, Markdown cleanup, code-block mode
   (`announce`, `skip` or `read`), the highlight window, highlight style, and font size
 
-Settings are stored in `config.json` next to the program (created on first run).
+Settings are stored in `config.json`, next to the program on Windows and in `~/.config/readaloud` on Ubuntu.
 
 From the command line:
 
@@ -101,12 +139,15 @@ python readaloud.py --say "Hello"      # test the current voice
 
 ## Known limitations
 
-- Windows only.
-- Highlighting happens in ReadAloud's own window, not inside the app you copied from.
-- Hotkeys don't fire while an app running **as administrator** has focus, unless ReadAloud also runs as administrator.
-- Reading a selection briefly uses the clipboard. Text on the clipboard is restored; images are not.
+- Windows and Ubuntu (other Linux desktops may work).
+- Highlighting inside the app needs an app that exposes its text to accessibility tools.
+- Each voice reads its own language: an English voice can't read Hindi script.
+- On Windows, hotkeys don't fire while an app running **as administrator** has focus, unless ReadAloud also runs as administrator.
+- On Windows, reading a selection briefly uses the clipboard. Text on the clipboard is restored; images are not.
 
 ## Uninstall
+
+**Ubuntu:** run `./uninstall.sh` (add `--purge` to delete your settings too), then delete the folder.
 
 **Source install:** run the uninstaller, then delete the folder. It stops ReadAloud and removes its shortcuts.
 
@@ -127,11 +168,18 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 powershell -ExecutionPolicy Bypass -File .\build.ps1   # -> dist\ReadAloud.exe
 ```
 
+## Tests
+
+```bash
+python -m pytest tests
+```
+
 ## Credits
 
 Speech is generated by Microsoft's Edge online text-to-speech service through the
 [edge-tts](https://github.com/rany2/edge-tts) library. Audio playback uses [pygame](https://www.pygame.org/).
-Hotkeys use [keyboard](https://github.com/boppreh/keyboard).
+Hotkeys use [keyboard](https://github.com/boppreh/keyboard) on Windows and
+[python-xlib](https://github.com/python-xlib/python-xlib) on Linux.
 
 ## License
 
