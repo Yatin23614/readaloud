@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import urllib.request
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -328,7 +329,7 @@ def sentence_spans(s: str) -> list[tuple[int, int]]:
     return spans
 
 
-def pack_chunks(s: str, sentences: list, first_max: int = 140, max_len: int = 1200) -> list:
+def pack_chunks(s: str, sentences: list, first_max: int = 140, max_len: int = 450) -> list:
     """Group sentences into TTS requests; the first is short so audio starts fast."""
     chunks: list[tuple[int, int]] = []
     cur: tuple[int, int] | None = None
@@ -355,7 +356,7 @@ def pack_chunks(s: str, sentences: list, first_max: int = 140, max_len: int = 12
     return [(a, b) for a, b in chunks if s[a:b].strip()]
 
 
-def split_text(text: str, first_max: int = 140, max_len: int = 1200) -> list[str]:
+def split_text(text: str, first_max: int = 140, max_len: int = 450) -> list[str]:
     """Plain-text chunks (kept for --say and tests)."""
     s = re.sub(r"\s+", " ", text).strip()
     return [s[a:b].strip() for a, b in pack_chunks(s, sentence_spans(s), first_max, max_len)]
@@ -425,6 +426,27 @@ async def synthesize(text: str, cfg: dict) -> tuple[bytes, list]:
         elif part["type"] == "WordBoundary":
             words.append((part["offset"] / 10_000, part["duration"] / 10_000, part["text"]))
     return bytes(buf), words
+
+
+TRIES = 3
+FETCH_TIMEOUT = 45  # seconds for one piece of text
+
+
+def is_unreadable(exc: Exception) -> bool:
+    """The service answered but had nothing to say (e.g. Hindi script with an English voice)."""
+    return type(exc) is edge_tts.exceptions.NoAudioReceived  # its subclasses are dropped connections
+
+
+def explain_error(exc: Exception) -> str:
+    if is_unreadable(exc):
+        return "This voice can't read that text. Try a voice for its language."
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, FutureTimeout)):
+        return "The voice service is too slow right now. Press play to try again."
+    if getattr(exc, "status", None) == 403 or isinstance(exc, edge_tts.exceptions.SkewAdjustmentError):
+        return "The voice service refused the request. Check this computer's date and time."
+    if isinstance(exc, OSError):  # includes aiohttp's connection errors
+        return "Can't connect to the voice service. Check your internet, VPN or firewall."
+    return f"The voice service had a problem ({type(exc).__name__}). Press play to try again."
 
 
 def locate_words(doc: Doc, a: int, b: int, words: list) -> list:
@@ -542,19 +564,31 @@ class Reader:
                 pass
         return False
 
+    def _fetch(self, sid: int, text: str, cfg: dict) -> tuple[bytes, list]:
+        """Audio for one piece of text. The service drops requests now and then, so try again."""
+        for attempt in range(1, TRIES + 1):
+            fut = asyncio.run_coroutine_threadsafe(synthesize(text, cfg), self.loop)
+            try:
+                return fut.result(timeout=FETCH_TIMEOUT)
+            except Exception as exc:
+                fut.cancel()
+                if attempt == TRIES or sid != self.session or is_unreadable(exc):
+                    raise
+                log.warning("voice service: attempt %d failed (%s: %s); trying again",
+                            attempt, type(exc).__name__, exc)
+                time.sleep(0.5 * attempt)
+        raise AssertionError("unreachable")
+
     def _synth(self, sid: int, doc: Doc, chunks: list, cfg: dict, q: queue.Queue) -> None:
         for a, b in chunks:
             if sid != self.session:
                 return
             try:
-                fut = asyncio.run_coroutine_threadsafe(synthesize(doc.spoken[a:b], cfg), self.loop)
-                data, words = fut.result(timeout=60)
+                data, words = self._fetch(sid, doc.spoken[a:b], cfg)
             except Exception as exc:
                 log.exception("synthesis failed (voice=%s)", cfg.get("voice"))
                 if sid == self.session:
-                    self.error = ("This voice can't read that text. Try a voice for its language."
-                                  if isinstance(exc, edge_tts.exceptions.NoAudioReceived)
-                                  else "Can't reach the voice service. Check your internet.")
+                    self.error = explain_error(exc)
                 break
             if data and not self._put(q, (data, (a, b), locate_words(doc, a, b, words)), sid):
                 return
